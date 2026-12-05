@@ -848,9 +848,9 @@ export class TimetableAnalyticsService {
         serviceName: s.serviceName,
         serviceDay: s.serviceDay,
         totalSessions: s.totalSessions.size,
-        requiredUshers: s.totalSessions.size * 6, // nominal average standard
+        requiredUshers: s.totalSessions.size * 8, // minimum 8 members per weekly service
         assignedUshers: s.assignedCount,
-        coveragePercent: s.totalSessions.size > 0 ? Number(((s.assignedCount / (s.totalSessions.size * 6)) * 100).toFixed(1)) : 100,
+        coveragePercent: s.totalSessions.size > 0 ? Number(((s.assignedCount / (s.totalSessions.size * 8)) * 100).toFixed(1)) : 100,
         completedCount: s.completedCount,
         presentCount: s.presentCount,
         lateCount: s.lateCount,

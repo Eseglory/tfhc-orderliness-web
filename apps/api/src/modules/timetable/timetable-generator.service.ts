@@ -26,6 +26,8 @@ export interface ServiceDefinition {
   serviceScheduleId?: string;
 }
 
+export const MIN_WEEKLY_SERVICE_MEMBERS = 8;
+
 export const WEEKLY_SERVICES: ServiceDefinition[] = [
   {
     sessionKey: 'TUESDAY_MIDWEEK',
@@ -36,7 +38,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
     startMinute: 45,
     endHour: 20,
     endMinute: 15,
-    defaultUshers: 4,
+    defaultUshers: MIN_WEEKLY_SERVICE_MEMBERS,
     serviceScheduleId: 'tuesday-midweek',
   },
   {
@@ -48,7 +50,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
     startMinute: 0,
     endHour: 10,
     endMinute: 0,
-    defaultUshers: 4,
+    defaultUshers: MIN_WEEKLY_SERVICE_MEMBERS,
     serviceScheduleId: 'thursday-divine',
   },
   {
@@ -60,7 +62,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
     startMinute: 0,
     endHour: 18,
     endMinute: 0,
-    defaultUshers: 6,
+    defaultUshers: MIN_WEEKLY_SERVICE_MEMBERS,
     serviceScheduleId: 'saturday-seat-arrangement',
   },
   {
@@ -72,7 +74,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
     startMinute: 30,
     endHour: 10,
     endMinute: 0,
-    defaultUshers: 8,
+    defaultUshers: MIN_WEEKLY_SERVICE_MEMBERS,
     serviceScheduleId: 'sunday-second',
   },
   {
@@ -84,7 +86,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
     startMinute: 30,
     endHour: 12,
     endMinute: 0,
-    defaultUshers: 8,
+    defaultUshers: MIN_WEEKLY_SERVICE_MEMBERS,
     serviceScheduleId: 'sunday-third',
   },
 ];
@@ -99,17 +101,29 @@ export interface TimetableConfig {
 
 export const DEFAULT_TIMETABLE_CONFIG: TimetableConfig = {
   quotas: {
-    TUESDAY_MIDWEEK: 4,
-    THURSDAY_DIVINE: 4,
-    SATURDAY_SEATS: 6,
-    SUNDAY_SECOND: 8,
-    SUNDAY_THIRD: 8,
+    TUESDAY_MIDWEEK: MIN_WEEKLY_SERVICE_MEMBERS,
+    THURSDAY_DIVINE: MIN_WEEKLY_SERVICE_MEMBERS,
+    SATURDAY_SEATS: MIN_WEEKLY_SERVICE_MEMBERS,
+    SUNDAY_SECOND: MIN_WEEKLY_SERVICE_MEMBERS,
+    SUNDAY_THIRD: MIN_WEEKLY_SERVICE_MEMBERS,
   },
   maxAssignmentsPerMemberPerWeek: 2,
   lookbackWeeks: 6,
   fairnessWeight: 0.7,
   consecutiveRestPreferred: true,
 };
+
+/**
+ * Deterministic Fisher-Yates shuffle using the seeded PRNG.
+ */
+function shuffleWithRng<T>(items: T[], rng: () => number): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
 
 /**
  * Seeded Mulberry32 pseudo-random number generator for deterministic repeatability and auditing.
@@ -141,17 +155,35 @@ export class TimetableGeneratorService {
   ) {}
 
   /**
-   * Loads current system configuration or falls back to defaults.
+   * Loads current system configuration or falls back to defaults,
+   * enforcing the mandatory minimum of 8 members for every weekly service.
    */
   async getConfig(): Promise<TimetableConfig> {
+    const normalizeQuotas = (raw?: Record<string, number>): Record<string, number> => {
+      const merged: Record<string, number> = { ...DEFAULT_TIMETABLE_CONFIG.quotas, ...(raw || {}) };
+      for (const service of WEEKLY_SERVICES) {
+        const val = Number(merged[service.sessionKey]);
+        merged[service.sessionKey] = Math.max(
+          MIN_WEEKLY_SERVICE_MEMBERS,
+          Number.isFinite(val) && val > 0 ? Math.floor(val) : MIN_WEEKLY_SERVICE_MEMBERS,
+        );
+      }
+      return merged;
+    };
+
     const setting = await this.prisma.systemSetting.findUnique({
       where: { key: 'timetable_config' },
     });
-    if (!setting) return DEFAULT_TIMETABLE_CONFIG;
+    if (!setting) {
+      return {
+        ...DEFAULT_TIMETABLE_CONFIG,
+        quotas: normalizeQuotas(),
+      };
+    }
     try {
       const parsed = JSON.parse(setting.value);
       return {
-        quotas: { ...DEFAULT_TIMETABLE_CONFIG.quotas, ...(parsed.quotas || {}) },
+        quotas: normalizeQuotas(parsed.quotas),
         maxAssignmentsPerMemberPerWeek:
           parsed.maxAssignmentsPerMemberPerWeek || DEFAULT_TIMETABLE_CONFIG.maxAssignmentsPerMemberPerWeek,
         lookbackWeeks: parsed.lookbackWeeks || DEFAULT_TIMETABLE_CONFIG.lookbackWeeks,
@@ -159,8 +191,208 @@ export class TimetableGeneratorService {
         consecutiveRestPreferred: parsed.consecutiveRestPreferred ?? DEFAULT_TIMETABLE_CONFIG.consecutiveRestPreferred,
       };
     } catch {
-      return DEFAULT_TIMETABLE_CONFIG;
+      return {
+        ...DEFAULT_TIMETABLE_CONFIG,
+        quotas: normalizeQuotas(),
+      };
     }
+  }
+
+  /**
+   * Selects `count` unique eligible active members for a given service using
+   * fairness tiers (lowest weekly load first, avoiding unnecessary consecutive Tue/Thu
+   * assignments and supervising minister overlap when alternatives exist).
+   */
+  private selectMembersForSession(params: {
+    sessionKey: string;
+    targetCount: number;
+    alreadyAssigned: string[];
+    eligibleMembers: MemberEligibilityResult[];
+    currentWeekAssignments: Map<string, number>;
+    pastCounts: Map<string, number>;
+    monthlyCounts: Map<string, number>;
+    assignedPerSession: Map<string, string[]>;
+    supervisingMinisterId?: string;
+    activeChairGroupIds?: Set<string>;
+    config: TimetableConfig;
+    rng: () => number;
+  }): string[] {
+    const selected = [...params.alreadyAssigned];
+    const selectedSet = new Set(selected);
+
+    while (selected.length < params.targetCount) {
+      const remaining = params.eligibleMembers.filter((m) => !selectedSet.has(m.memberId));
+      if (remaining.length === 0) break;
+
+      // Always prefer members with the fewest assignments so far this week.
+      // Whenever the pool is large enough (e.g. >= 24), this naturally stays <= maxAssignmentsPerMemberPerWeek.
+      let minWeekCount = Infinity;
+      for (const m of remaining) {
+        const c = params.currentWeekAssignments.get(m.memberId) || 0;
+        if (c < minWeekCount) minWeekCount = c;
+      }
+
+      let pool = remaining.filter((m) => (params.currentWeekAssignments.get(m.memberId) || 0) === minWeekCount);
+
+      // Spacing constraint: Avoid unnecessary consecutive Tuesday/Thursday assignments when alternatives exist
+      if (
+        params.config.consecutiveRestPreferred &&
+        (params.sessionKey === 'TUESDAY_MIDWEEK' || params.sessionKey === 'THURSDAY_DIVINE')
+      ) {
+        const pairedKey = params.sessionKey === 'TUESDAY_MIDWEEK' ? 'THURSDAY_DIVINE' : 'TUESDAY_MIDWEEK';
+        const pairedSet = new Set(params.assignedPerSession.get(pairedKey) || []);
+        const nonPaired = pool.filter((m) => !pairedSet.has(m.memberId));
+        if (nonPaired.length > 0) {
+          pool = nonPaired;
+        }
+      }
+
+      // Sunday double-duty avoidance when topping up
+      if (params.sessionKey === 'SUNDAY_SECOND' || params.sessionKey === 'SUNDAY_THIRD') {
+        const otherSunKey = params.sessionKey === 'SUNDAY_SECOND' ? 'SUNDAY_THIRD' : 'SUNDAY_SECOND';
+        const otherSunSet = new Set(params.assignedPerSession.get(otherSunKey) || []);
+        const nonOtherSun = pool.filter((m) => !otherSunSet.has(m.memberId));
+        if (nonOtherSun.length > 0) {
+          pool = nonOtherSun;
+        }
+      }
+
+      // Supervising minister non-overlap preference when alternatives exist in this tier
+      if (params.supervisingMinisterId) {
+        const nonMinister = pool.filter((m) => m.memberId !== params.supervisingMinisterId);
+        if (nonMinister.length > 0) {
+          pool = nonMinister;
+        }
+      }
+
+      const candidateWeights = pool.map((cand) => {
+        const pastCount = params.pastCounts.get(cand.memberId) || 0;
+        const fairnessMultiplier = 0.5 + params.config.fairnessWeight * 2;
+        let weight = 100 / (1 + pastCount * fairnessMultiplier);
+
+        // Monthly rotation constraint: prioritize candidates who need assignments to reach monthly target (>= 2)
+        const candMonthlyCount = params.monthlyCounts.get(cand.memberId) || 0;
+        if (candMonthlyCount === 0) {
+          weight *= 2.5;
+        } else if (candMonthlyCount === 1) {
+          weight *= 1.5;
+        }
+
+        // Preserve Saturday Group A / Group B preference when configured
+        if (
+          params.sessionKey === 'SATURDAY_SEATS' &&
+          params.activeChairGroupIds &&
+          params.activeChairGroupIds.has(cand.memberId)
+        ) {
+          weight *= 1.4;
+        }
+
+        return { member: cand, weight: Math.max(weight, 0.01) };
+      });
+
+      const totalWeight = candidateWeights.reduce((sum, c) => sum + c.weight, 0);
+      let roll = params.rng() * totalWeight;
+      let picked = candidateWeights[0].member;
+      for (const cw of candidateWeights) {
+        roll -= cw.weight;
+        if (roll <= 0) {
+          picked = cw.member;
+          break;
+        }
+      }
+
+      selected.push(picked.memberId);
+      selectedSet.add(picked.memberId);
+      params.currentWeekAssignments.set(
+        picked.memberId,
+        (params.currentWeekAssignments.get(picked.memberId) || 0) + 1,
+      );
+    }
+
+    return selected;
+  }
+
+  /**
+   * Validates that a generated weekly schedule strictly satisfies all mandatory rules:
+   * 1. All 5 weekly services are present.
+   * 2. Every scheduled service has >= 8 unique active eligible members (and >= required quota).
+   * 3. No inactive/ineligible members or duplicate assignments within any session.
+   * 4. Every active eligible member is assigned to at least one Sunday service.
+   * 5. Supervising minister & lead usher requirements are satisfied.
+   */
+  validateGeneratedSchedule(params: {
+    eligibleMembers: MemberEligibilityResult[];
+    assignedPerSession: Map<string, string[]>;
+    requiredPerSession: Map<string, number>;
+    assignedMinisters: Map<string, string>;
+    hasMinisterCandidates: boolean;
+  }): { valid: boolean; errors: string[] } {
+    const errors: string[] = [];
+    const eligibleIds = new Set(
+      params.eligibleMembers
+        .filter((m) => m.isEligible && m.criteria?.isActiveAndNotSuspended)
+        .map((m) => m.memberId),
+    );
+
+    if (eligibleIds.size < MIN_WEEKLY_SERVICE_MEMBERS) {
+      errors.push(
+        `Insufficient active eligible members: at least ${MIN_WEEKLY_SERVICE_MEMBERS} required per weekly service, but only ${eligibleIds.size} available.`,
+      );
+    }
+
+    for (const service of WEEKLY_SERVICES) {
+      const assigned = params.assignedPerSession.get(service.sessionKey) || [];
+      const required = Math.max(
+        MIN_WEEKLY_SERVICE_MEMBERS,
+        params.requiredPerSession.get(service.sessionKey) ?? service.defaultUshers,
+      );
+
+      const seen = new Set<string>();
+      const validUnique: string[] = [];
+      for (const memberId of assigned) {
+        if (seen.has(memberId)) {
+          errors.push(`${service.serviceName} (${service.sessionKey}) contains duplicate assignment for member ${memberId}.`);
+          continue;
+        }
+        seen.add(memberId);
+        if (!eligibleIds.has(memberId)) {
+          errors.push(`${service.serviceName} (${service.sessionKey}) includes inactive or ineligible member ${memberId}.`);
+          continue;
+        }
+        validUnique.push(memberId);
+      }
+
+      if (validUnique.length < MIN_WEEKLY_SERVICE_MEMBERS) {
+        errors.push(
+          `${service.serviceName} (${service.sessionKey}) has only ${validUnique.length} valid active member(s) assigned; minimum ${MIN_WEEKLY_SERVICE_MEMBERS} required.`,
+        );
+      } else if (validUnique.length < required) {
+        errors.push(
+          `${service.serviceName} (${service.sessionKey}) has only ${validUnique.length} valid active member(s) assigned; ${required} required.`,
+        );
+      }
+
+      if (params.hasMinisterCandidates && !params.assignedMinisters.get(service.sessionKey)) {
+        errors.push(`${service.serviceName} (${service.sessionKey}) is missing an assigned supervising minister.`);
+      }
+    }
+
+    const sundayAssigned = new Set<string>([
+      ...(params.assignedPerSession.get('SUNDAY_SECOND') || []),
+      ...(params.assignedPerSession.get('SUNDAY_THIRD') || []),
+    ]);
+
+    const missingFromSunday = Array.from(eligibleIds).filter((id) => !sundayAssigned.has(id));
+    if (missingFromSunday.length > 0) {
+      errors.push(
+        `${missingFromSunday.length} active eligible member(s) were not assigned to any Sunday service.`,
+      );
+    }
+
+    return {
+      valid: errors.length === 0,
+      errors,
+    };
   }
 
   /**
@@ -178,20 +410,73 @@ export class TimetableGeneratorService {
     sessions: TimetableServiceSession[];
     unfulfilledSlots: Array<{ sessionKey: string; missingCount: number; reason: string }>;
   }> {
-    const config = {
-      ...(await this.getConfig()),
+    const baseConfig = await this.getConfig();
+    const mergedQuotas: Record<string, number> = {
+      ...baseConfig.quotas,
+      ...(params.overrideConfig?.quotas || {}),
+    };
+    for (const service of WEEKLY_SERVICES) {
+      const rawVal = Number(mergedQuotas[service.sessionKey]);
+      mergedQuotas[service.sessionKey] = Math.max(
+        MIN_WEEKLY_SERVICE_MEMBERS,
+        Number.isFinite(rawVal) && rawVal > 0 ? Math.floor(rawVal) : MIN_WEEKLY_SERVICE_MEMBERS,
+      );
+    }
+
+    const config: TimetableConfig = {
+      ...baseConfig,
       ...(params.overrideConfig || {}),
+      quotas: mergedQuotas,
     };
 
     const seed = params.customSeed || randomBytes(16).toString('hex');
     const rng = createPrng(seed);
 
-    // 1. Fetch eligible active members
-    const eligibleMembers = await this.eligibilityService.getEligibleActiveMembers();
+    // 1. Fetch and deduplicate active eligible members (preserving all 5 eligibility rules)
+    const rawEligibleMembers = await this.eligibilityService.getEligibleActiveMembers();
+    const seenEligibleIds = new Set<string>();
+    const eligibleMembers: MemberEligibilityResult[] = [];
+    for (const m of rawEligibleMembers) {
+      if (!m || !m.memberId || !m.isEligible || !m.criteria?.isActiveAndNotSuspended) {
+        continue;
+      }
+      if (seenEligibleIds.has(m.memberId)) {
+        continue;
+      }
+      seenEligibleIds.add(m.memberId);
+      eligibleMembers.push(m);
+    }
 
-    // 2. Fetch lookback assignment history to calculate past load per member
-    const lookbackStart = new Date(params.weekStart);
-    lookbackStart.setDate(lookbackStart.getDate() - config.lookbackWeeks * 7);
+    // 2. Pre-flight staffing validation (fail BEFORE creating or modifying any DB records)
+    if (eligibleMembers.length < MIN_WEEKLY_SERVICE_MEMBERS) {
+      throw new BadRequestException(
+        `Insufficient active eligible members to generate a valid weekly timetable: at least ${MIN_WEEKLY_SERVICE_MEMBERS} active eligible members are required per service, but only ${eligibleMembers.length} active eligible member(s) are available.`,
+      );
+    }
+
+    for (const service of WEEKLY_SERVICES) {
+      const reqCount = config.quotas[service.sessionKey] ?? MIN_WEEKLY_SERVICE_MEMBERS;
+      if (reqCount > eligibleMembers.length) {
+        throw new BadRequestException(
+          `Insufficient active eligible members for ${service.serviceName}: requires ${reqCount} members, but only ${eligibleMembers.length} active eligible member(s) are available.`,
+        );
+      }
+    }
+
+    const weekMonday = new Date(
+      Date.UTC(
+        params.weekStart.getUTCFullYear(),
+        params.weekStart.getUTCMonth(),
+        params.weekStart.getUTCDate(),
+      ),
+    );
+    const weekSunday = new Date(weekMonday);
+    weekSunday.setUTCDate(weekSunday.getUTCDate() + 6);
+    const label = `Week of ${weekMonday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} – ${weekSunday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+
+    // 3. Fetch lookback assignment history to calculate past load and Sunday service balance
+    const lookbackStart = new Date(weekMonday);
+    lookbackStart.setUTCDate(lookbackStart.getUTCDate() - config.lookbackWeeks * 7);
 
     const pastAssignments = await this.prisma.timetableAssignment.findMany({
       where: {
@@ -201,7 +486,7 @@ export class TimetableGeneratorService {
           },
           serviceDate: {
             gte: lookbackStart,
-            lt: params.weekStart,
+            lt: weekMonday,
           },
         },
       },
@@ -213,12 +498,18 @@ export class TimetableGeneratorService {
       },
     });
 
-    // Map historical count and recency
     const pastCounts = new Map<string, number>();
+    const pastSun2Counts = new Map<string, number>();
+    const pastSun3Counts = new Map<string, number>();
     const lastAssignedDate = new Map<string, Date>();
 
     for (const pa of pastAssignments) {
       pastCounts.set(pa.memberId, (pastCounts.get(pa.memberId) || 0) + 1);
+      if (pa.session.sessionKey === 'SUNDAY_SECOND') {
+        pastSun2Counts.set(pa.memberId, (pastSun2Counts.get(pa.memberId) || 0) + 1);
+      } else if (pa.session.sessionKey === 'SUNDAY_THIRD') {
+        pastSun3Counts.set(pa.memberId, (pastSun3Counts.get(pa.memberId) || 0) + 1);
+      }
       const currLast = lastAssignedDate.get(pa.memberId);
       if (!currLast || pa.session.serviceDate > currLast) {
         lastAssignedDate.set(pa.memberId, pa.session.serviceDate);
@@ -226,7 +517,7 @@ export class TimetableGeneratorService {
     }
 
     // Fetch current calendar month assignments to prioritize members reaching >= 2 target
-    const monthStart = new Date(Date.UTC(params.weekStart.getUTCFullYear(), params.weekStart.getUTCMonth(), 1));
+    const monthStart = new Date(Date.UTC(weekMonday.getUTCFullYear(), weekMonday.getUTCMonth(), 1));
     const monthAssignments = await this.prisma.timetableAssignment.findMany({
       where: {
         session: {
@@ -235,7 +526,7 @@ export class TimetableGeneratorService {
           },
           serviceDate: {
             gte: monthStart,
-            lt: params.weekStart,
+            lt: weekMonday,
           },
         },
       },
@@ -247,152 +538,256 @@ export class TimetableGeneratorService {
       monthlyCounts.set(ma.memberId, (monthlyCounts.get(ma.memberId) || 0) + 1);
     }
 
-    // 3. Find or create TimetablePeriod
-    const weekMonday = new Date(
-      Date.UTC(
-        params.weekStart.getUTCFullYear(),
-        params.weekStart.getUTCMonth(),
-        params.weekStart.getUTCDate(),
-      ),
-    );
+    // 4. Select supervising ministers from Executive / Disciplinary pool
+    const rawMinisterCandidates = await this.getSupervisingMinisterCandidates();
+    const ministerCandidates = rawMinisterCandidates.filter((c: any) => !c.status || c.status === 'ACTIVE');
+    const assignedMinisters = new Map<string, string>();
+    if (ministerCandidates.length > 0) {
+      const shuffledMinisters = shuffleWithRng(ministerCandidates, rng);
+      WEEKLY_SERVICES.forEach((service, idx) => {
+        const minister = shuffledMinisters[idx % shuffledMinisters.length];
+        assignedMinisters.set(service.sessionKey, minister.id);
+      });
+    }
 
-    const weekSunday = new Date(weekMonday);
-    weekSunday.setUTCDate(weekSunday.getUTCDate() + 6);
+    // Load Saturday Chair Arrangement Group A/B parity if configured
+    const activeChairGroupIds = new Set<string>();
+    const chairSetting = await this.prisma.systemSetting?.findUnique({
+      where: { key: 'timetable_chair_groups' },
+    }).catch(() => null);
+    if (chairSetting?.value) {
+      try {
+        const parsedChair = JSON.parse(chairSetting.value);
+        const baseline = new Date(Date.UTC(2026, 10, 23));
+        const diffWeeks = Math.floor((weekMonday.getTime() - baseline.getTime()) / (7 * 86400000));
+        const isGroupA = Math.abs(diffWeeks) % 2 === 0;
+        const groupList = isGroupA ? parsedChair.groupA : parsedChair.groupB;
+        if (Array.isArray(groupList)) {
+          for (const id of groupList) {
+            if (typeof id === 'string') activeChairGroupIds.add(id);
+          }
+        }
+      } catch {
+        // Ignore malformed chair group JSON
+      }
+    }
 
-    const label = `Week of ${weekMonday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} – ${weekSunday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+    // 5. Schedule Sunday FIRST so EVERY active eligible member is guaranteed a Sunday assignment
+    //    and both SUNDAY_SECOND and SUNDAY_THIRD satisfy >= 8 (and their quotas).
+    const currentWeekAssignments = new Map<string, number>();
+    const assignedPerSession = new Map<string, string[]>();
+    const requiredPerSession = new Map<string, number>();
 
-    let period = await this.prisma.timetablePeriod.findFirst({
-      where: { weekStart: weekMonday, periodType: 'REGULAR_WEEKLY' },
+    const reqSun2 = Math.max(MIN_WEEKLY_SERVICE_MEMBERS, config.quotas['SUNDAY_SECOND'] ?? MIN_WEEKLY_SERVICE_MEMBERS);
+    const reqSun3 = Math.max(MIN_WEEKLY_SERVICE_MEMBERS, config.quotas['SUNDAY_THIRD'] ?? MIN_WEEKLY_SERVICE_MEMBERS);
+
+    let targetSun2 = reqSun2;
+    let targetSun3 = reqSun3;
+    const totalEligible = eligibleMembers.length;
+    if (totalEligible > targetSun2 + targetSun3) {
+      const extra = totalEligible - (targetSun2 + targetSun3);
+      for (let i = 0; i < extra; i++) {
+        if (targetSun2 <= targetSun3) {
+          targetSun2++;
+        } else {
+          targetSun3++;
+        }
+      }
+    }
+
+    requiredPerSession.set('SUNDAY_SECOND', targetSun2);
+    requiredPerSession.set('SUNDAY_THIRD', targetSun3);
+
+    const sun2MinisterId = assignedMinisters.get('SUNDAY_SECOND');
+    const sun3MinisterId = assignedMinisters.get('SUNDAY_THIRD');
+
+    // Phase 5a: Partition all N active eligible members across SUNDAY_SECOND & SUNDAY_THIRD
+    const cap1Sun2 =
+      totalEligible >= targetSun2 + targetSun3
+        ? targetSun2
+        : Math.min(targetSun2, Math.ceil((totalEligible * targetSun2) / (targetSun2 + targetSun3)));
+    const cap1Sun3 = totalEligible - cap1Sun2;
+
+    const shuffledForSunday = shuffleWithRng(eligibleMembers, rng).map((m) => {
+      const p2 = pastSun2Counts.get(m.memberId) || 0;
+      const p3 = pastSun3Counts.get(m.memberId) || 0;
+      let affinity: number;
+      if (m.memberId === sun2MinisterId && m.memberId !== sun3MinisterId) {
+        affinity = -1000; // Supervising 2nd -> prefer ushering 3rd
+      } else if (m.memberId === sun3MinisterId && m.memberId !== sun2MinisterId) {
+        affinity = 1000; // Supervising 3rd -> prefer ushering 2nd
+      } else {
+        affinity = (p3 - p2) + (rng() - 0.5) * 0.5;
+      }
+      return { member: m, affinity };
     });
 
-    if (!period) {
-      period = await this.prisma.timetablePeriod.create({
-        data: {
-          weekStart: weekMonday,
-          periodType: 'REGULAR_WEEKLY',
-          label,
-          status: TimetablePeriodStatus.DRAFT,
-          currentVersion: 1,
-        },
-      });
-    } else {
-      // Increment version number on regeneration
-      period = await this.prisma.timetablePeriod.update({
-        where: { id: period.id },
-        data: {
-          currentVersion: { increment: 1 },
-          status: TimetablePeriodStatus.DRAFT,
-        },
-      });
+    shuffledForSunday.sort((a, b) => Math.abs(b.affinity) - Math.abs(a.affinity));
+
+    let sun2Members: string[] = [];
+    let sun3Members: string[] = [];
+
+    for (const item of shuffledForSunday) {
+      const mId = item.member.memberId;
+      if (item.affinity >= 0) {
+        if (sun2Members.length < cap1Sun2) {
+          sun2Members.push(mId);
+        } else {
+          sun3Members.push(mId);
+        }
+      } else {
+        if (sun3Members.length < cap1Sun3) {
+          sun3Members.push(mId);
+        } else {
+          sun2Members.push(mId);
+        }
+      }
+      currentWeekAssignments.set(mId, (currentWeekAssignments.get(mId) || 0) + 1);
     }
 
-    const versionNumber = period.currentVersion;
+    assignedPerSession.set('SUNDAY_SECOND', sun2Members);
+    assignedPerSession.set('SUNDAY_THIRD', sun3Members);
 
-    // 4. Constraint-based scheduling across the 5 services
-    const currentWeekAssignments = new Map<string, number>(); // memberId -> count this week
-    const assignedPerSession = new Map<string, string[]>(); // sessionKey -> memberId[]
-    const unfulfilledSlots: Array<{ sessionKey: string; missingCount: number; reason: string }> = [];
+    // Phase 5b: If N < targetSun2 + targetSun3 (e.g. 8 <= N < 16), top up each Sunday service to its target (>= 8)
+    if (sun2Members.length < targetSun2) {
+      sun2Members = this.selectMembersForSession({
+        sessionKey: 'SUNDAY_SECOND',
+        targetCount: targetSun2,
+        alreadyAssigned: sun2Members,
+        eligibleMembers,
+        currentWeekAssignments,
+        pastCounts,
+        monthlyCounts,
+        assignedPerSession,
+        supervisingMinisterId: sun2MinisterId,
+        config,
+        rng,
+      });
+      assignedPerSession.set('SUNDAY_SECOND', sun2Members);
+    }
 
-    // Schedule each of the 5 services
+    if (sun3Members.length < targetSun3) {
+      sun3Members = this.selectMembersForSession({
+        sessionKey: 'SUNDAY_THIRD',
+        targetCount: targetSun3,
+        alreadyAssigned: sun3Members,
+        eligibleMembers,
+        currentWeekAssignments,
+        pastCounts,
+        monthlyCounts,
+        assignedPerSession,
+        supervisingMinisterId: sun3MinisterId,
+        config,
+        rng,
+      });
+      assignedPerSession.set('SUNDAY_THIRD', sun3Members);
+    }
+
+    // Rotate Sunday Lead Usher (index 0) fairly via PRNG and avoid supervising minister overlap
+    for (const sunKey of ['SUNDAY_SECOND', 'SUNDAY_THIRD'] as const) {
+      const list = [...(assignedPerSession.get(sunKey) || [])];
+      if (list.length > 1) {
+        const minId = assignedMinisters.get(sunKey);
+        const leadCandidates = list
+          .map((id, idx) => ({ id, idx }))
+          .filter((entry) => entry.id !== minId);
+        const chosenPool = leadCandidates.length > 0 ? leadCandidates : list.map((id, idx) => ({ id, idx }));
+        const pick = chosenPool[Math.floor(rng() * chosenPool.length)];
+        if (pick.idx !== 0) {
+          [list[0], list[pick.idx]] = [list[pick.idx], list[0]];
+        }
+        assignedPerSession.set(sunKey, list);
+      }
+    }
+
+    // 6. Schedule Tuesday, Thursday, and Saturday services (each >= 8)
     for (const service of WEEKLY_SERVICES) {
-      const required = config.quotas[service.sessionKey] ?? service.defaultUshers;
-      const assignedMembers: string[] = [];
+      if (service.sessionKey === 'SUNDAY_SECOND' || service.sessionKey === 'SUNDAY_THIRD') {
+        continue;
+      }
 
-      // Determine available candidates for this service
-      // A candidate must:
-      // a) Not already be assigned to this session
-      // b) Not exceed maxAssignmentsPerMemberPerWeek
-      const eligiblePool = eligibleMembers.filter((m) => {
-        const assignedThisWeek = currentWeekAssignments.get(m.memberId) || 0;
-        return assignedThisWeek < config.maxAssignmentsPerMemberPerWeek;
+      const required = Math.max(
+        MIN_WEEKLY_SERVICE_MEMBERS,
+        config.quotas[service.sessionKey] ?? service.defaultUshers,
+      );
+      requiredPerSession.set(service.sessionKey, required);
+
+      const selected = this.selectMembersForSession({
+        sessionKey: service.sessionKey,
+        targetCount: required,
+        alreadyAssigned: [],
+        eligibleMembers,
+        currentWeekAssignments,
+        pastCounts,
+        monthlyCounts,
+        assignedPerSession,
+        supervisingMinisterId: assignedMinisters.get(service.sessionKey),
+        activeChairGroupIds: service.sessionKey === 'SATURDAY_SEATS' ? activeChairGroupIds : undefined,
+        config,
+        rng,
       });
 
-      const slotsToFill = Math.min(required, eligiblePool.length);
-
-      for (let slot = 0; slot < slotsToFill; slot++) {
-        // Compute dynamic fair weights for remaining candidates
-        const candidates = eligiblePool.filter((m) => !assignedMembers.includes(m.memberId));
-        if (candidates.length === 0) break;
-
-        const candidateWeights: Array<{ member: MemberEligibilityResult; weight: number }> = [];
-
-        for (const cand of candidates) {
-          const currentWeekCount = currentWeekAssignments.get(cand.memberId) || 0;
-          const pastCount = pastCounts.get(cand.memberId) || 0;
-
-          // Base inverse weight: fewer assignments = higher probability
-          let weight = 100 / (1 + currentWeekCount * 4 + pastCount * 1.5);
-
-          // Monthly rotation constraint: prioritize candidates who need assignments to reach monthly target (>=2)
-          const candMonthlyCount = monthlyCounts.get(cand.memberId) || 0;
-          if (candMonthlyCount === 0) {
-            weight *= 2.5;
-          } else if (candMonthlyCount === 1) {
-            weight *= 1.5;
-          }
-
-          // Spacing constraint: Avoid assigning the same member to both Tuesday and Thursday in the same week when alternatives exist
-          if (service.sessionKey === 'THURSDAY_DIVINE' && assignedPerSession.get('TUESDAY_MIDWEEK')?.includes(cand.memberId)) {
-            weight *= 0.1;
-          } else if (service.sessionKey === 'TUESDAY_MIDWEEK' && assignedPerSession.get('THURSDAY_DIVINE')?.includes(cand.memberId)) {
-            weight *= 0.1;
-          }
-
-          // Sunday consecutive service rest constraint:
-          // If this is SUNDAY_THIRD and they are already assigned to SUNDAY_SECOND (or vice-versa), penalize heavily
-          if (service.sessionKey === 'SUNDAY_THIRD' && assignedPerSession.get('SUNDAY_SECOND')?.includes(cand.memberId)) {
-            weight *= 0.05;
-          } else if (service.sessionKey === 'SUNDAY_SECOND' && assignedPerSession.get('SUNDAY_THIRD')?.includes(cand.memberId)) {
-            weight *= 0.05;
-          }
-
-          candidateWeights.push({ member: cand, weight: Math.max(weight, 0.01) });
+      // Ensure Lead Usher (index 0) is not the session's supervising minister when alternatives exist
+      const sessionMinisterId = assignedMinisters.get(service.sessionKey);
+      if (selected.length > 1 && sessionMinisterId && selected[0] === sessionMinisterId) {
+        const swapIdx = selected.findIndex((id) => id !== sessionMinisterId);
+        if (swapIdx > 0) {
+          [selected[0], selected[swapIdx]] = [selected[swapIdx], selected[0]];
         }
-
-        // Weighted random selection using seeded PRNG
-        const totalWeight = candidateWeights.reduce((sum, c) => sum + c.weight, 0);
-        let roll = rng() * totalWeight;
-        let selected = candidateWeights[0].member;
-
-        for (const cw of candidateWeights) {
-          roll -= cw.weight;
-          if (roll <= 0) {
-            selected = cw.member;
-            break;
-          }
-        }
-
-        assignedMembers.push(selected.memberId);
-        currentWeekAssignments.set(
-          selected.memberId,
-          (currentWeekAssignments.get(selected.memberId) || 0) + 1,
-        );
       }
 
-      assignedPerSession.set(service.sessionKey, assignedMembers);
-
-      if (assignedMembers.length < required) {
-        unfulfilledSlots.push({
-          sessionKey: service.sessionKey,
-          missingCount: required - assignedMembers.length,
-          reason: `Eligible active member pool exhausted under max weekly assignment limit (${config.maxAssignmentsPerMemberPerWeek}/week)`,
-        });
-      }
+      assignedPerSession.set(service.sessionKey, selected);
     }
+
+    // 7. Strict Post-Generation Validation (MUST pass before persisting anything)
+    const validation = this.validateGeneratedSchedule({
+      eligibleMembers,
+      assignedPerSession,
+      requiredPerSession,
+      assignedMinisters,
+      hasMinisterCandidates: ministerCandidates.length > 0,
+    });
+
+    if (!validation.valid) {
+      throw new BadRequestException(
+        `Generated timetable failed staffing validation: ${validation.errors.join(' ')}`,
+      );
+    }
+
+    const unfulfilledSlots: Array<{ sessionKey: string; missingCount: number; reason: string }> = [];
 
     // Calculate fairness metrics
     const assignedMemberCounts = Array.from(currentWeekAssignments.values());
     const totalAssignedSlots = assignedMemberCounts.reduce((a, b) => a + b, 0);
     const totalRequiredSlots = WEEKLY_SERVICES.reduce(
-      (sum, s) => sum + (config.quotas[s.sessionKey] ?? s.defaultUshers),
+      (sum, s) => sum + (requiredPerSession.get(s.sessionKey) ?? MIN_WEEKLY_SERVICE_MEMBERS),
       0,
     );
 
+    const sundayAssignedSet = new Set<string>([
+      ...(assignedPerSession.get('SUNDAY_SECOND') || []),
+      ...(assignedPerSession.get('SUNDAY_THIRD') || []),
+    ]);
+
+    // Meeting the minimum of 8 takes priority over the weekly cap; tell reviewers when it was exceeded.
+    const overCapCount = assignedMemberCounts.filter((c) => c > config.maxAssignmentsPerMemberPerWeek).length;
+    const workloadWarnings =
+      overCapCount > 0
+        ? [
+            `${overCapCount} member(s) exceed the limit of ${config.maxAssignmentsPerMemberPerWeek} assignments this week: only ${eligibleMembers.length} active eligible members are available to fill ${totalRequiredSlots} slots.`,
+          ]
+        : [];
+
     const metadata: Prisma.InputJsonValue = {
+      workloadWarnings,
       seed,
       generationType: params.generationType,
       configSnapshot: config as unknown as Prisma.InputJsonValue,
       eligibleCount: eligibleMembers.length,
+      sundayCoverageCount: sundayAssignedSet.size,
+      sundayCoveragePercentage: eligibleMembers.length > 0 ? Math.round((sundayAssignedSet.size / eligibleMembers.length) * 1000) / 10 : 0,
+      minimumMembersPerService: MIN_WEEKLY_SERVICE_MEMBERS,
+      allServicesMeetMinimum: true,
       totalRequiredSlots,
       totalAssignedSlots,
       coveragePercentage: Math.round((totalAssignedSlots / totalRequiredSlots) * 1000) / 10,
@@ -401,30 +796,49 @@ export class TimetableGeneratorService {
     };
 
     const summary: Prisma.InputJsonValue = {
-      services: WEEKLY_SERVICES.map((s) => ({
-        sessionKey: s.sessionKey,
-        serviceName: s.serviceName,
-        required: config.quotas[s.sessionKey] ?? s.defaultUshers,
-        assigned: assignedPerSession.get(s.sessionKey)?.length || 0,
-        isFullyStaffed: (assignedPerSession.get(s.sessionKey)?.length || 0) >= (config.quotas[s.sessionKey] ?? s.defaultUshers),
-      })),
+      services: WEEKLY_SERVICES.map((s) => {
+        const req = requiredPerSession.get(s.sessionKey) ?? MIN_WEEKLY_SERVICE_MEMBERS;
+        const assigned = assignedPerSession.get(s.sessionKey)?.length || 0;
+        return {
+          sessionKey: s.sessionKey,
+          serviceName: s.serviceName,
+          required: req,
+          assigned,
+          isFullyStaffed: assigned >= req && assigned >= MIN_WEEKLY_SERVICE_MEMBERS,
+        };
+      }),
       uniqueMembersScheduled: currentWeekAssignments.size,
+      sundayCoverageCount: sundayAssignedSet.size,
     };
 
-    // 5. Select supervising ministers from Executive / Disciplinary pool
-    const ministerCandidates = await this.getSupervisingMinisterCandidates();
-    const assignedMinisters = new Map<string, string>();
-    if (ministerCandidates.length > 0) {
-      // Fairly and pseudo-randomly distribute candidates across the 5 weekly services
-      const shuffled = [...ministerCandidates].sort(() => rng() - 0.5);
-      WEEKLY_SERVICES.forEach((service, idx) => {
-        const minister = shuffled[idx % shuffled.length];
-        assignedMinisters.set(service.sessionKey, minister.id);
-      });
-    }
-
-    // 6. Persist TimetableVersion, Sessions and Assignments atomically
+    // 8. Persist TimetablePeriod, TimetableVersion, Sessions and Assignments atomically
     const result = await this.prisma.$transaction(async (tx) => {
+      let period = await tx.timetablePeriod.findFirst({
+        where: { weekStart: weekMonday, periodType: 'REGULAR_WEEKLY' },
+      });
+
+      if (!period) {
+        period = await tx.timetablePeriod.create({
+          data: {
+            weekStart: weekMonday,
+            periodType: 'REGULAR_WEEKLY',
+            label,
+            status: TimetablePeriodStatus.DRAFT,
+            currentVersion: 1,
+          },
+        });
+      } else {
+        period = await tx.timetablePeriod.update({
+          where: { id: period.id },
+          data: {
+            currentVersion: { increment: 1 },
+            status: TimetablePeriodStatus.DRAFT,
+          },
+        });
+      }
+
+      const versionNumber = period.currentVersion;
+
       // Mark any previous active versions for this period as SUPERSEDED
       await tx.timetableVersion.updateMany({
         where: { periodId: period.id, status: { notIn: ['SUPERSEDED', 'REJECTED'] } },
@@ -455,7 +869,7 @@ export class TimetableGeneratorService {
         const endTime = new Date(serviceDate);
         endTime.setUTCHours(service.endHour - 1, service.endMinute, 0, 0);
 
-        const required = config.quotas[service.sessionKey] ?? service.defaultUshers;
+        const required = requiredPerSession.get(service.sessionKey) ?? MIN_WEEKLY_SERVICE_MEMBERS;
         const memberIds = assignedPerSession.get(service.sessionKey) || [];
         const ministerId = assignedMinisters.get(service.sessionKey) || null;
 
@@ -471,7 +885,7 @@ export class TimetableGeneratorService {
             endTime,
             requiredUshers: required,
             assignedUshersCount: memberIds.length,
-            isFullyStaffed: memberIds.length >= required,
+            isFullyStaffed: memberIds.length >= required && memberIds.length >= MIN_WEEKLY_SERVICE_MEMBERS,
             supervisingMinisterId: ministerId,
             assignments: {
               create: memberIds.map((mId, index) => {

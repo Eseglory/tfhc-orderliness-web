@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../../common/rbac/audit.service';
 import { TimetableNotificationService } from './timetable-notification.service';
+import { MIN_WEEKLY_SERVICE_MEMBERS } from './timetable-generator.service';
 import {
   TimetablePeriodStatus,
   TimetableVersionStatus,
@@ -494,6 +495,10 @@ export class TimetableReviewService {
       throw new BadRequestException('A reason is required when rejecting a timetable');
     }
 
+    if (params.decision === TimetableReviewDecision.APPROVED) {
+      await this.assertWeeklyStaffing(params.versionId);
+    }
+
     const policy = await this.getPolicy();
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -646,6 +651,9 @@ export class TimetableReviewService {
       );
     }
 
+    // Applies to override publishing too: an under-staffed weekly timetable is never valid.
+    await this.assertWeeklyStaffing(versionId);
+
     const publishedAt = new Date();
 
     const result = await this.prisma.$transaction(async (tx) => {
@@ -796,6 +804,53 @@ export class TimetableReviewService {
   }
 
   /**
+   * Blocks approval or publication of a regular weekly timetable in which any service has
+   * fewer than the minimum number of distinct, active members.
+   */
+  private async assertWeeklyStaffing(versionId: string) {
+    const sessions = await this.prisma.timetableServiceSession.findMany({
+      where: { versionId, isSpecialEvent: false, version: { period: { periodType: 'REGULAR_WEEKLY' } } },
+      include: { assignments: { include: { member: { include: { user: true } } } } },
+    });
+
+    const shortfalls = sessions.flatMap((session) => {
+      const active = new Set(
+        session.assignments
+          .filter(({ member: m }) => m.status === 'ACTIVE' && (!m.user || (m.user.isActive && !m.user.deactivatedAt)))
+          .map((a) => a.memberId),
+      );
+      return active.size < MIN_WEEKLY_SERVICE_MEMBERS
+        ? [`${session.serviceName} has ${active.size} of ${MIN_WEEKLY_SERVICE_MEMBERS}`]
+        : [];
+    });
+
+    if (shortfalls.length > 0) {
+      throw new BadRequestException(
+        `Insufficient staffing: ${shortfalls.join('; ')} active members. Regenerate or correct the timetable before approving or publishing it.`,
+      );
+    }
+  }
+
+  /**
+   * Blocks a manual change that would take an active member off their only Sunday assignment.
+   */
+  private async assertKeepsSundayCoverage(memberId: string, versionId: string, leavingSessionId: string) {
+    const member = await this.prisma.member.findUnique({ where: { id: memberId }, include: { user: true } });
+    const isActive =
+      member?.status === 'ACTIVE' && (!member.user || (member.user.isActive && !member.user.deactivatedAt));
+    if (!isActive) return;
+
+    const otherSunday = await this.prisma.timetableAssignment.findFirst({
+      where: { memberId, sessionId: { not: leavingSessionId }, session: { versionId, serviceDay: 'SUNDAY' } },
+    });
+    if (!otherSunday) {
+      throw new BadRequestException(
+        `${member.firstName} ${member.lastName} would be left without a Sunday assignment. Every active member must serve on Sunday; swap them with a member in the other Sunday service instead.`,
+      );
+    }
+  }
+
+  /**
    * Controlled manual assignment adjustment by Designated Reviewer or Admin.
    * Changes an usher assignment, records an audit log, validates constraints,
    * and resets prior approvals requiring fresh review.
@@ -839,6 +894,10 @@ export class TimetableReviewService {
     // Verify new member is not already in this session
     if (session.assignments.some((a) => a.memberId === params.newMemberId)) {
       throw new BadRequestException('The replacement member is already assigned to this service session');
+    }
+
+    if (session.serviceDay === 'SUNDAY' && !session.isSpecialEvent) {
+      await this.assertKeepsSundayCoverage(params.existingMemberId, session.versionId, session.id);
     }
 
     const res = await this.prisma.$transaction(async (tx) => {
@@ -923,6 +982,13 @@ export class TimetableReviewService {
 
     if (a1.session.versionId !== a2.session.versionId) {
       throw new BadRequestException('Cannot swap assignments belonging to different timetable versions');
+    }
+
+    // Moving between a Sunday and a non-Sunday service must not cost anyone their only Sunday.
+    for (const [from, to] of [[a1, a2], [a2, a1]]) {
+      if (from.session.serviceDay === 'SUNDAY' && to.session.serviceDay !== 'SUNDAY') {
+        await this.assertKeepsSundayCoverage(from.memberId, from.session.versionId, from.sessionId);
+      }
     }
 
     const versionId = a1.session.versionId;

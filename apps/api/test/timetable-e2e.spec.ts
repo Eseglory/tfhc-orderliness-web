@@ -91,6 +91,39 @@ describe('Automated Weekly Ushering Timetable E2E & Integration Verification Sui
       designatedReviewers.map((r) => r.id),
       superAdminUser.id,
     );
+
+    // Ensure at least 24 eligible active members exist in the E2E DB for weekly scheduling tests
+    const existingEligible = await eligibilityService.getEligibleActiveMembers();
+    if (existingEligible.length < 24) {
+      const seedPrefix = `e2e_pool_${Date.now()}`;
+      for (let i = existingEligible.length; i < 24; i++) {
+        const u = await prisma.user.create({
+          data: {
+            email: `${seedPrefix}_${i}@tfhc.test`,
+            passwordHash: '$2b$10$hashedtestpassword1234567890',
+            role: 'MEMBER',
+            isActive: true,
+            lastLoginAt: new Date(),
+          },
+        });
+        const m = await prisma.member.create({
+          data: {
+            userId: u.id,
+            memberCode: `${seedPrefix}_M${i}`,
+            firstName: 'Usher',
+            lastName: `Pool${i}`,
+            phoneNumber: `+234809900${String(i).padStart(4, '0')}`,
+            status: MemberStatus.ACTIVE,
+          },
+        });
+        await prisma.clockInAttempt.create({
+          data: {
+            memberId: m.id,
+            success: true,
+          },
+        });
+      }
+    }
   }, 60000);
 
   afterAll(async () => {
@@ -310,6 +343,21 @@ describe('Automated Weekly Ushering Timetable E2E & Integration Verification Sui
     expect(sun2?.id).not.toEqual(sun3?.id);
     expect(sun2?.serviceDay).toBe('SUNDAY');
     expect(sun3?.serviceDay).toBe('SUNDAY');
+
+    // Verify every weekly service has >= 8 assigned members and every active eligible member is on Sunday
+    const eligiblePool = await eligibilityService.getEligibleActiveMembers();
+    const sundayAssignedIds = new Set<string>();
+    for (const s of versionDetails.sessions) {
+      expect(s.assignments.length).toBeGreaterThanOrEqual(8);
+      if (s.serviceDay === 'SUNDAY') {
+        for (const a of s.assignments) {
+          sundayAssignedIds.add(a.memberId);
+        }
+      }
+    }
+    for (const m of eligiblePool) {
+      expect(sundayAssignedIds.has(m.memberId)).toBe(true);
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -381,14 +429,29 @@ describe('Automated Weekly Ushering Timetable E2E & Integration Verification Sui
   // -------------------------------------------------------------------------
   // Test 6: Insufficient Members Handling
   // -------------------------------------------------------------------------
-  it('Scenario 6: Reports partial coverage without ever assigning ineligible members', async () => {
-    const result = await generatorService.generateTimetable({
-      weekStart: new Date('2028-03-06T00:00:00.000Z'),
-      generationType: TimetableGenerationType.MANUAL_INITIAL,
-    });
+  it('Scenario 6: Rejects generation with insufficient staffing error rather than creating an invalid timetable', async () => {
+    const fullPool = await eligibilityService.getEligibleActiveMembers();
+    const insufficientDate = new Date('2028-03-06T00:00:00.000Z');
+    const spy = jest
+      .spyOn(eligibilityService, 'getEligibleActiveMembers')
+      .mockResolvedValueOnce(fullPool.slice(0, 7));
 
-    expect(result.sessions).toHaveLength(5);
-    expect(Array.isArray(result.unfulfilledSlots)).toBe(true);
+    try {
+      await expect(
+        generatorService.generateTimetable({
+          weekStart: insufficientDate,
+          generationType: TimetableGenerationType.MANUAL_INITIAL,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      // Must NOT persist an invalid period/timetable for that week
+      const createdInvalid = await prisma.timetablePeriod.findFirst({
+        where: { weekStart: insufficientDate, periodType: 'REGULAR_WEEKLY' },
+      });
+      expect(createdInvalid).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // -------------------------------------------------------------------------
@@ -752,6 +815,62 @@ describe('Automated Weekly Ushering Timetable E2E & Integration Verification Sui
       });
       expect(updatedSession.supervisingMinisterId).toBe(ministerCandidates[0].id);
     }
+  });
+
+  it('Scenario 17b: Blocks manual changes and approvals that break Sunday coverage or the 8-member minimum', async () => {
+    const result = await timetableService.catchUpOrGenerate(superAdminUser.id, 'CURRENT');
+    const versionId = result.version.id;
+    const all = await prisma.timetableAssignment.findMany({
+      where: { session: { versionId } },
+      include: { session: true },
+    });
+    const sunday = all.filter((a) => a.session.serviceDay === 'SUNDAY');
+    const soleSunday = sunday.find((a) => sunday.filter((b) => b.memberId === a.memberId).length === 1)!;
+    const weekday = all.find(
+      (a) =>
+        a.session.serviceDay !== 'SUNDAY' &&
+        a.memberId !== soleSunday.memberId &&
+        !all.some((b) => b.sessionId === a.sessionId && b.memberId === soleSunday.memberId) &&
+        !all.some((b) => b.sessionId === soleSunday.sessionId && b.memberId === a.memberId),
+    )!;
+
+    await expect(
+      reviewService.swapAssignments({
+        assignmentId1: soleSunday.id,
+        assignmentId2: weekday.id,
+        actorUserId: designatedReviewers[0].id,
+      }),
+    ).rejects.toThrow(/without a Sunday assignment/);
+
+    const pool = await eligibilityService.getEligibleActiveMembers();
+    const replacement = pool.find(
+      (m) => !all.some((a) => a.sessionId === soleSunday.sessionId && a.memberId === m.memberId),
+    )!;
+    await expect(
+      reviewService.adjustAssignment({
+        sessionId: soleSunday.sessionId,
+        existingMemberId: soleSunday.memberId,
+        newMemberId: replacement.memberId,
+        reason: 'Should be blocked',
+        actorUserId: designatedReviewers[0].id,
+      }),
+    ).rejects.toThrow(/without a Sunday assignment/);
+
+    // Drop one weekly service below 8: approval and override publication must both be refused.
+    const tuesday = all.filter((a) => a.session.sessionKey === 'TUESDAY_MIDWEEK');
+    await prisma.timetableAssignment.deleteMany({
+      where: { id: { in: tuesday.slice(7).map((a) => a.id) } },
+    });
+    await expect(
+      reviewService.submitReview({
+        versionId,
+        reviewerUserId: designatedReviewers[0].id,
+        decision: TimetableReviewDecision.APPROVED,
+      }),
+    ).rejects.toThrow(/Insufficient staffing/);
+    await expect(reviewService.publishTimetable(versionId, superAdminUser.id, true)).rejects.toThrow(
+      /Insufficient staffing/,
+    );
   });
 
   // -------------------------------------------------------------------------
