@@ -46,6 +46,7 @@ function createHarness(options: {
   ministers?: Array<{ id: string; firstName: string; lastName: string; status?: string; roleInUnit?: string }>;
   systemSettings?: Record<string, string>;
   pastApprovedAssignments?: Array<{ memberId: string; serviceDate: Date; sessionKey: string }>;
+  extraActiveMembers?: MemberEligibilityResult[];
 }) {
   const periods: any[] = [];
   const versions: any[] = [];
@@ -171,6 +172,9 @@ function createHarness(options: {
 
   const eligibilityMock: any = {
     getEligibleActiveMembers: jest.fn().mockResolvedValue(options.eligibleMembers),
+    getAllActiveMembersForSunday: jest
+      .fn()
+      .mockResolvedValue([...options.eligibleMembers, ...(options.extraActiveMembers ?? [])]),
   };
 
   const notificationsMock: any = {
@@ -193,7 +197,7 @@ function createHarness(options: {
 describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 Staffing Rules', () => {
   const weekMonday = new Date('2026-12-07T00:00:00.000Z');
 
-  it.each([8, 10, 12, 16, 20, 24, 27, 40])(
+  it.each([30, 31, 36, 40, 45])(
     'assigns EVERY active member on Sunday and >= 8 unique active members to EVERY weekly service (pool size = %i)',
     async (memberCount) => {
       const eligible = Array.from({ length: memberCount }, (_, i) => makeEligibleMember(i + 1));
@@ -230,7 +234,9 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
         // No duplicate assignments within a service
         expect(uniqueIds.size).toBe(assignedIds.length);
         // At least 8 assigned members per service
-        expect(uniqueIds.size).toBeGreaterThanOrEqual(MIN_WEEKLY_SERVICE_MEMBERS);
+        expect(uniqueIds.size).toBeGreaterThanOrEqual(
+          session.serviceDay === 'SUNDAY' ? 15 : MIN_WEEKLY_SERVICE_MEMBERS,
+        );
         expect(session.assignedUshersCount).toBe(uniqueIds.size);
         expect(session.isFullyStaffed).toBe(true);
         // Every assigned member is active & eligible
@@ -341,7 +347,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
   });
 
   it('rejects custom service quota exceeding available active eligible members without mutating history', async () => {
-    const eligible = Array.from({ length: 10 }, (_, i) => makeEligibleMember(i + 1));
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
     const { service, prismaMock } = createHarness({
       eligibleMembers: eligible,
     });
@@ -352,7 +358,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
         generationType: TimetableGenerationType.MANUAL_INITIAL,
         overrideConfig: {
           quotas: {
-            TUESDAY_MIDWEEK: 12,
+            TUESDAY_MIDWEEK: 40,
             THURSDAY_DIVINE: 8,
             SATURDAY_SEATS: 8,
             SUNDAY_SECOND: 8,
@@ -360,13 +366,13 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
           },
         },
       }),
-    ).rejects.toThrow(/Mid-Week Service.*requires 12/i);
+    ).rejects.toThrow(/Mid-Week Service.*requires 40/i);
 
     expect(prismaMock.$transaction).not.toHaveBeenCalled();
   });
 
   it('overrides legacy timetable_config quotas below 8 to enforce minimum 8 per service', async () => {
-    const eligible = Array.from({ length: 24 }, (_, i) => makeEligibleMember(i + 1));
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
     const { service } = createHarness({
       eligibleMembers: eligible,
       systemSettings: {
@@ -400,7 +406,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
   });
 
   it('rotates fairly across multiple weeks without repeatedly excluding any active member', async () => {
-    const eligible = Array.from({ length: 26 }, (_, i) => makeEligibleMember(i + 1));
+    const eligible = Array.from({ length: 32 }, (_, i) => makeEligibleMember(i + 1));
     const ministers = [
       { id: eligible[0].memberId, firstName: 'Exec', lastName: 'One', roleInUnit: 'Executive' },
       { id: eligible[1].memberId, firstName: 'Exec', lastName: 'Two', roleInUnit: 'Leader' },
@@ -456,7 +462,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
   });
 
   it('avoids assigning a session supervising minister as floor usher or lead usher in the same session when alternatives exist', async () => {
-    const eligible = Array.from({ length: 24 }, (_, i) => makeEligibleMember(i + 1));
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
     const ministers = [
       { id: eligible[0].memberId, firstName: 'Min', lastName: 'Alpha', roleInUnit: 'Executive' },
     ];
@@ -489,21 +495,23 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
   });
 
   it('validateGeneratedSchedule detects duplicates, inactive members, < 8 staffing, and missing Sunday members', () => {
-    const eligible = Array.from({ length: 10 }, (_, i) => makeEligibleMember(i + 1));
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
     const { service } = createHarness({ eligibleMembers: eligible });
 
     const requiredPerSession = new Map<string, number>(
-      WEEKLY_SERVICES.map((s) => [s.sessionKey, 8]),
+      WEEKLY_SERVICES.map((s) => [s.sessionKey, s.serviceDay === 'SUNDAY' ? 15 : 8]),
     );
     const assignedMinisters = new Map<string, string>();
 
     const validIds8 = eligible.slice(0, 8).map((m) => m.memberId);
+    const sun2Ids = eligible.slice(0, 15).map((m) => m.memberId);
+    const sun3Ids = eligible.slice(15, 30).map((m) => m.memberId);
     const assignedPerSession = new Map<string, string[]>([
       ['TUESDAY_MIDWEEK', [...validIds8]],
       ['THURSDAY_DIVINE', [...validIds8]],
       ['SATURDAY_SEATS', [...validIds8]],
-      ['SUNDAY_SECOND', [...validIds8]],
-      ['SUNDAY_THIRD', [...eligible.slice(2, 10).map((m) => m.memberId)]],
+      ['SUNDAY_SECOND', [...sun2Ids]],
+      ['SUNDAY_THIRD', [...sun3Ids]],
     ]);
 
     expect(
@@ -544,7 +552,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
 
     // 3. Active member omitted from Sunday -> invalid
     const omitSunMap = new Map(assignedPerSession);
-    omitSunMap.set('SUNDAY_THIRD', [...validIds8]); // members 9 and 10 left out of Sunday!
+    omitSunMap.set('SUNDAY_THIRD', sun3Ids.slice(0, 13)); // two members left out of Sunday and below 15!
     const omitSunRes = service.validateGeneratedSchedule({
       eligibleMembers: eligible,
       assignedPerSession: omitSunMap,
@@ -569,7 +577,55 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
       return (res.version.metadata as any).workloadWarnings as string[];
     };
 
-    expect(await run(8)).toHaveLength(1);
-    expect(await run(24)).toEqual([]);
+    expect(await run(30)).toEqual([]);
+    await expect(run(29)).rejects.toThrow(/Sunday/);
+  });
+
+  it('puts every active member on Sunday, in two disjoint groups (one per service), even without app activity', async () => {
+    const eligible = Array.from({ length: 29 }, (_, i) => makeEligibleMember(i + 1));
+    const inactiveInApp = Array.from({ length: 9 }, (_, i) =>
+      makeEligibleMember(100 + i, { isEligible: false, exclusionReasons: ['Has never signed into the application since launch'] }),
+    );
+    const { service } = createHarness({ eligibleMembers: eligible, extraActiveMembers: inactiveInApp });
+
+    const res = await service.generateTimetable({
+      weekStart: weekMonday,
+      generationType: TimetableGenerationType.MANUAL_INITIAL,
+      customSeed: 'sunday-all',
+    });
+    const ids = (key: string) =>
+      (res.sessions.find((s: any) => s.sessionKey === key) as any).assignments.map((a: any) => a.memberId) as string[];
+    const sun2 = ids('SUNDAY_SECOND');
+    const sun3 = ids('SUNDAY_THIRD');
+
+    expect(new Set([...sun2, ...sun3]).size).toBe(38);
+    expect(sun2.filter((id) => sun3.includes(id))).toHaveLength(0);
+    expect(Math.abs(sun2.length - sun3.length)).toBeLessThanOrEqual(1);
+    // Weekday services still use only app-eligible members
+    for (const key of ['TUESDAY_MIDWEEK', 'THURSDAY_DIVINE', 'SATURDAY_SEATS']) {
+      expect(ids(key).every((id) => id.startsWith('member-0'))).toBe(true);
+    }
+  });
+
+  it('swaps which group serves the 2nd vs 3rd service from week to week', async () => {
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
+    const past: Array<{ memberId: string; serviceDate: Date; sessionKey: string }> = [];
+    const { service } = createHarness({ eligibleMembers: eligible, pastApprovedAssignments: past });
+    const group2: string[][] = [];
+    for (let week = 0; week < 3; week++) {
+      const res = await service.generateTimetable({
+        weekStart: new Date(Date.UTC(2026, 11, 7 + week * 7)),
+        generationType: TimetableGenerationType.SCHEDULED_AUTO,
+        customSeed: `rot-${week}`,
+      });
+      for (const s of res.sessions as any[]) {
+        for (const a of s.assignments)
+          past.push({ memberId: a.memberId, serviceDate: s.serviceDate, sessionKey: s.sessionKey });
+      }
+      group2.push((res.sessions.find((s: any) => s.sessionKey === 'SUNDAY_SECOND') as any).assignments.map((a: any) => a.memberId));
+    }
+    // Over 3 weeks no member is stuck on the 2nd service every single week
+    const stuck = eligible.filter((m) => group2.every((g) => g.includes(m.memberId)));
+    expect(stuck).toHaveLength(0);
   });
 });

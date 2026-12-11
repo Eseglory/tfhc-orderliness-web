@@ -27,6 +27,14 @@ export interface ServiceDefinition {
 }
 
 export const MIN_WEEKLY_SERVICE_MEMBERS = 8;
+/** Sunday rule: every member serves on Sunday; each of 2nd and 3rd service needs at least 15. */
+export const MIN_SUNDAY_SERVICE_MEMBERS = 15;
+
+export function minMembersForSession(sessionKey: string): number {
+  return sessionKey === 'SUNDAY_SECOND' || sessionKey === 'SUNDAY_THIRD'
+    ? MIN_SUNDAY_SERVICE_MEMBERS
+    : MIN_WEEKLY_SERVICE_MEMBERS;
+}
 
 export const WEEKLY_SERVICES: ServiceDefinition[] = [
   {
@@ -104,8 +112,8 @@ export const DEFAULT_TIMETABLE_CONFIG: TimetableConfig = {
     TUESDAY_MIDWEEK: MIN_WEEKLY_SERVICE_MEMBERS,
     THURSDAY_DIVINE: MIN_WEEKLY_SERVICE_MEMBERS,
     SATURDAY_SEATS: MIN_WEEKLY_SERVICE_MEMBERS,
-    SUNDAY_SECOND: MIN_WEEKLY_SERVICE_MEMBERS,
-    SUNDAY_THIRD: MIN_WEEKLY_SERVICE_MEMBERS,
+    SUNDAY_SECOND: MIN_SUNDAY_SERVICE_MEMBERS,
+    SUNDAY_THIRD: MIN_SUNDAY_SERVICE_MEMBERS,
   },
   maxAssignmentsPerMemberPerWeek: 2,
   lookbackWeeks: 6,
@@ -163,10 +171,8 @@ export class TimetableGeneratorService {
       const merged: Record<string, number> = { ...DEFAULT_TIMETABLE_CONFIG.quotas, ...(raw || {}) };
       for (const service of WEEKLY_SERVICES) {
         const val = Number(merged[service.sessionKey]);
-        merged[service.sessionKey] = Math.max(
-          MIN_WEEKLY_SERVICE_MEMBERS,
-          Number.isFinite(val) && val > 0 ? Math.floor(val) : MIN_WEEKLY_SERVICE_MEMBERS,
-        );
+        const min = minMembersForSession(service.sessionKey);
+        merged[service.sessionKey] = Math.max(min, Number.isFinite(val) && val > 0 ? Math.floor(val) : min);
       }
       return merged;
     };
@@ -330,7 +336,7 @@ export class TimetableGeneratorService {
     const errors: string[] = [];
     const eligibleIds = new Set(
       params.eligibleMembers
-        .filter((m) => m.isEligible && m.criteria?.isActiveAndNotSuspended)
+        .filter((m) => m.criteria?.isActiveAndNotSuspended)
         .map((m) => m.memberId),
     );
 
@@ -342,8 +348,9 @@ export class TimetableGeneratorService {
 
     for (const service of WEEKLY_SERVICES) {
       const assigned = params.assignedPerSession.get(service.sessionKey) || [];
+      const minForService = minMembersForSession(service.sessionKey);
       const required = Math.max(
-        MIN_WEEKLY_SERVICE_MEMBERS,
+        minForService,
         params.requiredPerSession.get(service.sessionKey) ?? service.defaultUshers,
       );
 
@@ -362,9 +369,9 @@ export class TimetableGeneratorService {
         validUnique.push(memberId);
       }
 
-      if (validUnique.length < MIN_WEEKLY_SERVICE_MEMBERS) {
+      if (validUnique.length < minForService) {
         errors.push(
-          `${service.serviceName} (${service.sessionKey}) has only ${validUnique.length} valid active member(s) assigned; minimum ${MIN_WEEKLY_SERVICE_MEMBERS} required.`,
+          `${service.serviceName} (${service.sessionKey}) has only ${validUnique.length} valid active member(s) assigned; minimum ${minForService} required.`,
         );
       } else if (validUnique.length < required) {
         errors.push(
@@ -417,9 +424,10 @@ export class TimetableGeneratorService {
     };
     for (const service of WEEKLY_SERVICES) {
       const rawVal = Number(mergedQuotas[service.sessionKey]);
+      const minForService = minMembersForSession(service.sessionKey);
       mergedQuotas[service.sessionKey] = Math.max(
-        MIN_WEEKLY_SERVICE_MEMBERS,
-        Number.isFinite(rawVal) && rawVal > 0 ? Math.floor(rawVal) : MIN_WEEKLY_SERVICE_MEMBERS,
+        minForService,
+        Number.isFinite(rawVal) && rawVal > 0 ? Math.floor(rawVal) : minForService,
       );
     }
 
@@ -447,6 +455,18 @@ export class TimetableGeneratorService {
       eligibleMembers.push(m);
     }
 
+    // Sunday uses EVERY active member, not only those who pass the app-engagement checks.
+    const sundayPool: MemberEligibilityResult[] = [...eligibleMembers];
+    const getSundayMembers = (this.eligibilityService as any).getAllActiveMembersForSunday;
+    if (typeof getSundayMembers === 'function') {
+      for (const m of (await getSundayMembers.call(this.eligibilityService)) as MemberEligibilityResult[]) {
+        if (m?.memberId && m.criteria?.isActiveAndNotSuspended && !seenEligibleIds.has(m.memberId)) {
+          seenEligibleIds.add(m.memberId);
+          sundayPool.push(m);
+        }
+      }
+    }
+
     // 2. Pre-flight staffing validation (fail BEFORE creating or modifying any DB records)
     if (eligibleMembers.length < MIN_WEEKLY_SERVICE_MEMBERS) {
       throw new BadRequestException(
@@ -454,7 +474,19 @@ export class TimetableGeneratorService {
       );
     }
 
+    const sundayRequired =
+      (config.quotas['SUNDAY_SECOND'] ?? MIN_SUNDAY_SERVICE_MEMBERS) +
+      (config.quotas['SUNDAY_THIRD'] ?? MIN_SUNDAY_SERVICE_MEMBERS);
+    if (sundayPool.length < sundayRequired) {
+      throw new BadRequestException(
+        `Insufficient active members for Sunday: Second and Third service need at least ${MIN_SUNDAY_SERVICE_MEMBERS} each (${sundayRequired} total, every member serves once), but only ${sundayPool.length} active member(s) are available.`,
+      );
+    }
+
     for (const service of WEEKLY_SERVICES) {
+      if (service.sessionKey === 'SUNDAY_SECOND' || service.sessionKey === 'SUNDAY_THIRD') {
+        continue; // Sunday staffing is checked against the full active pool above.
+      }
       const reqCount = config.quotas[service.sessionKey] ?? MIN_WEEKLY_SERVICE_MEMBERS;
       if (reqCount > eligibleMembers.length) {
         throw new BadRequestException(
@@ -578,12 +610,12 @@ export class TimetableGeneratorService {
     const assignedPerSession = new Map<string, string[]>();
     const requiredPerSession = new Map<string, number>();
 
-    const reqSun2 = Math.max(MIN_WEEKLY_SERVICE_MEMBERS, config.quotas['SUNDAY_SECOND'] ?? MIN_WEEKLY_SERVICE_MEMBERS);
-    const reqSun3 = Math.max(MIN_WEEKLY_SERVICE_MEMBERS, config.quotas['SUNDAY_THIRD'] ?? MIN_WEEKLY_SERVICE_MEMBERS);
+    const reqSun2 = Math.max(MIN_SUNDAY_SERVICE_MEMBERS, config.quotas['SUNDAY_SECOND'] ?? MIN_SUNDAY_SERVICE_MEMBERS);
+    const reqSun3 = Math.max(MIN_SUNDAY_SERVICE_MEMBERS, config.quotas['SUNDAY_THIRD'] ?? MIN_SUNDAY_SERVICE_MEMBERS);
 
     let targetSun2 = reqSun2;
     let targetSun3 = reqSun3;
-    const totalEligible = eligibleMembers.length;
+    const totalEligible = sundayPool.length;
     if (totalEligible > targetSun2 + targetSun3) {
       const extra = totalEligible - (targetSun2 + targetSun3);
       for (let i = 0; i < extra; i++) {
@@ -608,7 +640,7 @@ export class TimetableGeneratorService {
         : Math.min(targetSun2, Math.ceil((totalEligible * targetSun2) / (targetSun2 + targetSun3)));
     const cap1Sun3 = totalEligible - cap1Sun2;
 
-    const shuffledForSunday = shuffleWithRng(eligibleMembers, rng).map((m) => {
+    const shuffledForSunday = shuffleWithRng(sundayPool, rng).map((m) => {
       const p2 = pastSun2Counts.get(m.memberId) || 0;
       const p3 = pastSun3Counts.get(m.memberId) || 0;
       let affinity: number;
@@ -654,7 +686,7 @@ export class TimetableGeneratorService {
         sessionKey: 'SUNDAY_SECOND',
         targetCount: targetSun2,
         alreadyAssigned: sun2Members,
-        eligibleMembers,
+        eligibleMembers: sundayPool,
         currentWeekAssignments,
         pastCounts,
         monthlyCounts,
@@ -671,7 +703,7 @@ export class TimetableGeneratorService {
         sessionKey: 'SUNDAY_THIRD',
         targetCount: targetSun3,
         alreadyAssigned: sun3Members,
-        eligibleMembers,
+        eligibleMembers: sundayPool,
         currentWeekAssignments,
         pastCounts,
         monthlyCounts,
@@ -741,7 +773,7 @@ export class TimetableGeneratorService {
 
     // 7. Strict Post-Generation Validation (MUST pass before persisting anything)
     const validation = this.validateGeneratedSchedule({
-      eligibleMembers,
+      eligibleMembers: sundayPool,
       assignedPerSession,
       requiredPerSession,
       assignedMinisters,
@@ -785,7 +817,8 @@ export class TimetableGeneratorService {
       configSnapshot: config as unknown as Prisma.InputJsonValue,
       eligibleCount: eligibleMembers.length,
       sundayCoverageCount: sundayAssignedSet.size,
-      sundayCoveragePercentage: eligibleMembers.length > 0 ? Math.round((sundayAssignedSet.size / eligibleMembers.length) * 1000) / 10 : 0,
+      sundayPoolCount: sundayPool.length,
+      sundayCoveragePercentage: sundayPool.length > 0 ? Math.round((sundayAssignedSet.size / sundayPool.length) * 1000) / 10 : 0,
       minimumMembersPerService: MIN_WEEKLY_SERVICE_MEMBERS,
       allServicesMeetMinimum: true,
       totalRequiredSlots,
@@ -804,7 +837,7 @@ export class TimetableGeneratorService {
           serviceName: s.serviceName,
           required: req,
           assigned,
-          isFullyStaffed: assigned >= req && assigned >= MIN_WEEKLY_SERVICE_MEMBERS,
+          isFullyStaffed: assigned >= req && assigned >= minMembersForSession(s.sessionKey),
         };
       }),
       uniqueMembersScheduled: currentWeekAssignments.size,

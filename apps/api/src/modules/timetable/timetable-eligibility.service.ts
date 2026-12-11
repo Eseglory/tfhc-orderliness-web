@@ -67,6 +67,23 @@ export class TimetableEligibilityService {
   }
 
   /**
+   * Every active member (status ACTIVE, account not deactivated), regardless of app sign-in
+   * or clock-in history. Sunday services use this full roster.
+   */
+  async getAllActiveMembersForSunday(): Promise<MemberEligibilityResult[]> {
+    const allMembers = await this.prisma.member.findMany({
+      include: {
+        user: true,
+        subTeam: true,
+        attendanceRecords: { select: { id: true, actualArrivalTime: true, status: true, joinedAt: true } },
+        clockInAttempts: { select: { id: true, attemptedAt: true, success: true } },
+      },
+      orderBy: [{ lastName: 'asc' }, { firstName: 'asc' }],
+    });
+    return allMembers.map((m) => this.evaluateMember(m)).filter((m) => m.criteria.isActiveAndNotSuspended);
+  }
+
+  /**
    * Full administrative audit of all members and lookup table entries with eligibility status and reasons.
    */
   async getEligibilityAudit(): Promise<{
