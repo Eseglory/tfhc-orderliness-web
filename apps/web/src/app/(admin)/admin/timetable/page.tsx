@@ -44,7 +44,8 @@ import {
 import { AdminLayoutShell } from '../../../../components/admin/AdminLayoutShell';
 import { fetchApi, ApiError } from '../../../../lib/api';
 import { useAuth } from '../../../../lib/auth';
-import { PageLoader } from '../../../../components/ui';
+import { PageLoader, Modal } from '../../../../components/ui';
+import { SearchableMemberSelect } from '../../../../components/ui/SearchableMemberSelect';
 
 interface TimetableAssignment {
   id: string;
@@ -240,6 +241,8 @@ export default function AdminTimetablePage() {
   const [adjustReason, setAdjustReason] = useState('');
   const [submittingAdjust, setSubmittingAdjust] = useState(false);
 
+  const [adjustError, setAdjustError] = useState('');
+
   // Supervising Minister state
   const [ministers, setMinisters] = useState<Array<{ id: string; firstName: string; lastName: string; roleInUnit: string }>>([]);
   const [ministerModalSession, setMinisterModalSession] = useState<TimetableSession | null>(null);
@@ -253,6 +256,7 @@ export default function AdminTimetablePage() {
   const [swapAssignmentId2, setSwapAssignmentId2] = useState('');
   const [swapReason, setSwapReason] = useState('');
   const [submittingSwap, setSubmittingSwap] = useState(false);
+  const [swapError, setSwapError] = useState('');
 
   // Position & Role update state
   const [positionModalAssignment, setPositionModalAssignment] = useState<{ id: string; name: string; position: string; role: string } | null>(null);
@@ -372,6 +376,39 @@ export default function AdminTimetablePage() {
       setError(err instanceof Error ? err.message : 'Failed to load timetable');
     }
   }, []);
+
+  useEffect(() => {
+    setDetailedSession(current => current ? data?.sessions.find(session => session.id === current.id) || null : null);
+  }, [data]);
+
+  const refreshEditedTimetable = async () => {
+    if (!data?.version) return;
+    const current = await fetchApi<CurrentTimetableResponse>('/timetable/admin/current');
+    if (current.version?.id === data.version.id) { setData(current); return; }
+    const ver = await fetchApi<any>('/timetable/admin/version/' + data.version.id);
+    const sessions = (ver.sessions || []).map((session: any) => {
+      const previous = data.sessions.find(item => item.id === session.id);
+      const assignments = session.assignments.map((assignment: any) => ({ ...assignment,
+        fullName: `${assignment.member.firstName} ${assignment.member.lastName}`.trim(),
+        memberCode: assignment.member.memberCode, profilePhotoUrl: assignment.member.profilePhotoUrl,
+      }));
+      const lead = assignments.find((assignment: TimetableAssignment) => assignment.role === 'LEAD_USHER' || assignment.position?.toLowerCase().includes('lead')) || assignments[0];
+      return { ...previous, ...session, serviceTitle: session.serviceTitle || session.serviceName,
+        assignments, leadUsher: lead ? { id: lead.memberId, name: lead.fullName, role: lead.role, position: lead.position } : null,
+        supervisingMinister: session.supervisingMinister ? { ...session.supervisingMinister,
+          name: `${session.supervisingMinister.firstName} ${session.supervisingMinister.lastName}`.trim() } : null };
+    });
+    setData(previous => previous ? { ...previous, version: ver, period: ver.period || previous.period,
+      sessions, reviews: ver.reviews || [] } : previous);
+  };
+
+  const openMemberEditor = (session: TimetableSession, memberId: string) => {
+    setAdjustSession(session);
+    setAdjustOldMemberId(memberId);
+    setAdjustNewMemberId('');
+    setAdjustReason('');
+    setAdjustError('');
+  };
 
   // Load eligibility stats
   const loadEligibility = useCallback(async () => {
@@ -615,13 +652,14 @@ export default function AdminTimetablePage() {
   };
 
   const handleAdjustAssignment = async () => {
-    if (!adjustSession || !adjustOldMemberId || !adjustNewMemberId || !adjustReason.trim()) {
-      alert('Please fill out all fields including the reason for replacement.');
+    if (!adjustSession || !adjustOldMemberId || !adjustNewMemberId) {
+      setAdjustError('Select a replacement member.');
       return;
     }
     setSubmittingAdjust(true);
     setActionSuccess('');
     setError('');
+    setAdjustError('');
     try {
       await fetchApi('/timetable/admin/adjust', {
         method: 'POST',
@@ -629,17 +667,17 @@ export default function AdminTimetablePage() {
           sessionId: adjustSession.id,
           existingMemberId: adjustOldMemberId,
           newMemberId: adjustNewMemberId,
-          reason: adjustReason.trim(),
+          reason: adjustReason.trim() || 'Member replacement from timetable editor',
         }),
       });
+      await refreshEditedTimetable().catch(() => setError('Your change was saved, but the updated timetable could not be loaded. Refresh the page to see it.'));
       setAdjustSession(null);
       setAdjustOldMemberId('');
       setAdjustNewMemberId('');
       setAdjustReason('');
-      setActionSuccess('Usher successfully replaced and recorded in the audit log!');
-      await loadCurrent();
+      setActionSuccess(isPublished ? 'Member replaced. The published timetable is updated.' : 'Member replaced. Previous approvals have been reset for review.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Adjustment failed');
+      setAdjustError(err instanceof Error ? err.message : 'Adjustment failed');
     } finally {
       setSubmittingAdjust(false);
     }
@@ -665,8 +703,8 @@ export default function AdminTimetablePage() {
       setMinisterModalSession(null);
       setSelectedMinisterId('');
       setMinisterReason('');
-      setActionSuccess('Supervising minister updated successfully! Prior approvals have been reset for fresh review.');
-      await loadCurrent();
+      setActionSuccess(isPublished ? 'Supervising minister updated on the published timetable.' : 'Supervising minister updated. Previous approvals have been reset for review.');
+      await refreshEditedTimetable().catch(() => setError('Your change was saved, but the updated timetable could not be loaded. Refresh the page to see it.'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update minister');
     } finally {
@@ -684,6 +722,7 @@ export default function AdminTimetablePage() {
       return;
     }
     setSubmittingSwap(true);
+    setSwapError('');
     setActionSuccess('');
     setError('');
     try {
@@ -695,14 +734,14 @@ export default function AdminTimetablePage() {
           reason: swapReason.trim() || undefined,
         }),
       });
+      await refreshEditedTimetable().catch(() => setError('Your change was saved, but the updated timetable could not be loaded. Refresh the page to see it.'));
       setShowSwapModal(false);
       setSwapAssignmentId1('');
       setSwapAssignmentId2('');
       setSwapReason('');
-      setActionSuccess('Ushers swapped successfully! Prior approvals have been reset for fresh review.');
-      await loadCurrent();
+      setActionSuccess(isPublished ? 'Members swapped. The published timetable is updated.' : 'Members swapped. Previous approvals have been reset for review.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to swap ushers');
+      setSwapError(err instanceof Error ? err.message : 'Failed to swap ushers');
     } finally {
       setSubmittingSwap(false);
     }
@@ -726,8 +765,8 @@ export default function AdminTimetablePage() {
       setPositionModalAssignment(null);
       setEditPosition('');
       setPositionReason('');
-      setActionSuccess('Position & role updated successfully! Prior approvals have been reset for fresh review.');
-      await loadCurrent();
+      setActionSuccess(isPublished ? 'Position and role updated on the published timetable.' : 'Position and role updated. Previous approvals have been reset for review.');
+      await refreshEditedTimetable().catch(() => setError('Your change was saved, but the updated timetable could not be loaded. Refresh the page to see it.'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update position');
     } finally {
@@ -891,9 +930,9 @@ export default function AdminTimetablePage() {
               <span>Special Events</span>
             </button>
 
-            {data?.sessions && data.sessions.length > 0 && !isPublished && (
+            {data?.sessions && data.sessions.length > 0 && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
               <button
-                onClick={() => setShowSwapModal(true)}
+                onClick={() => { setSwapAssignmentId1(''); setSwapAssignmentId2(''); setSwapError(''); setShowSwapModal(true); }}
                 className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs transition-colors shadow-sm"
               >
                 <ArrowLeftRight className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
@@ -1494,7 +1533,7 @@ export default function AdminTimetablePage() {
                           </div>
                         </div>
 
-                        {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                        {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                           <button
                             onClick={() => {
                               setMinisterModalSession(detailedSession);
@@ -1577,9 +1616,9 @@ export default function AdminTimetablePage() {
                         <h4 className="text-sm font-extrabold text-slate-900 dark:text-white">
                           Assigned Ushering Team ({detailedSession.assignments?.length || 0} Ushers)
                         </h4>
-                        {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                        {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                           <button
-                            onClick={() => setShowSwapModal(true)}
+                            onClick={() => { setSwapAssignmentId1(''); setSwapAssignmentId2(''); setSwapError(''); setShowSwapModal(true); }}
                             className="text-xs font-bold text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 cursor-pointer"
                           >
                             Swap Ushers
@@ -1596,7 +1635,7 @@ export default function AdminTimetablePage() {
                               <th className="p-3">Member Code</th>
                               <th className="p-3">Eligibility</th>
                               <th className="p-3">Status</th>
-                              {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                              {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                                 <th className="p-3 text-right">Actions</th>
                               )}
                             </tr>
@@ -1619,7 +1658,9 @@ export default function AdminTimetablePage() {
                                       <div className="w-7 h-7 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 flex items-center justify-center font-bold text-[11px]">
                                         {usherPhoto ? <img src={usherPhoto} alt={usherName} className="w-full h-full object-cover" /> : usherName?.charAt(0)}
                                       </div>
-                                      <span>{usherName}</span>
+                                      {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) ? (
+                                        <button type="button" onClick={() => openMemberEditor(detailedSession, a.memberId)} className="text-left underline decoration-dotted underline-offset-4 hover:text-red-600" title="Click to change member">{usherName}</button>
+                                      ) : <span>{usherName}</span>}
                                     </div>
                                   </td>
                                   <td className="p-3 text-slate-500 font-mono text-[11px]">{usherCode}</td>
@@ -1630,7 +1671,7 @@ export default function AdminTimetablePage() {
                                     </span>
                                   </td>
                                   <td className="p-3 text-slate-500 font-medium">Scheduled</td>
-                                  {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                                  {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                                     <td className="p-3 text-right">
                                       <div className="flex items-center justify-end gap-1">
                                         <button
@@ -1651,10 +1692,7 @@ export default function AdminTimetablePage() {
                                         </button>
                                         <button
                                           onClick={() => {
-                                            setAdjustSession(detailedSession);
-                                            setAdjustOldMemberId(a.memberId);
-                                            setAdjustNewMemberId('');
-                                            setAdjustReason('');
+                                            openMemberEditor(detailedSession, a.memberId);
                                           }}
                                           className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 cursor-pointer"
                                         >
@@ -1752,7 +1790,7 @@ export default function AdminTimetablePage() {
                                 </div>
                               </div>
 
-                              {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                              {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                                 <button
                                   onClick={() => {
                                     setMinisterModalSession(session);
@@ -1853,7 +1891,9 @@ export default function AdminTimetablePage() {
                                   </div>
                                   <div className="min-w-0">
                                     <p className="text-xs font-extrabold text-slate-900 dark:text-white truncate">
-                                      {usherName}
+                                      {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) ? (
+                                        <button type="button" onClick={() => openMemberEditor(session, a.memberId)} className="text-left underline decoration-dotted underline-offset-4 hover:text-red-600" title="Click to change member">{usherName}</button>
+                                      ) : usherName}
                                     </p>
                                     <p className="text-[10px] text-slate-400 truncate">
                                       {usherCode} {a.position ? `• ${a.position}` : ''}
@@ -1862,7 +1902,7 @@ export default function AdminTimetablePage() {
                                 </div>
 
                                 {/* Modifier Action Buttons */}
-                                {!isPublished && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
+                                {(can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
                                   <div className="flex items-center gap-1 shrink-0">
                                     <button
                                       onClick={() => {
@@ -1883,10 +1923,7 @@ export default function AdminTimetablePage() {
                                     </button>
                                     <button
                                       onClick={() => {
-                                        setAdjustSession(session);
-                                        setAdjustOldMemberId(a.memberId);
-                                        setAdjustNewMemberId('');
-                                        setAdjustReason('');
+                                        openMemberEditor(session, a.memberId);
                                       }}
                                       className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
                                       title="Replace Usher"
@@ -2899,46 +2936,27 @@ export default function AdminTimetablePage() {
 
         {/* Modal: Replace Usher */}
         {adjustSession && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl flex flex-col gap-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-lg font-black text-slate-900 dark:text-white">
-                    Replace Usher
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">{adjustSession.serviceTitle}</p>
-                </div>
-                <button
-                  onClick={() => setAdjustSession(null)}
-                  className="h-8 w-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center font-bold"
-                >
-                  ✕
-                </button>
-              </div>
+          <Modal open title="Replace member" onClose={() => { if (!submittingAdjust) setAdjustSession(null); }}>
+            <div className="flex flex-col gap-4">
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                Replacing <strong>{adjustSession.assignments.find(a => a.memberId === adjustOldMemberId)?.fullName}</strong>.
+                {isPublished ? ' Changes appear immediately on the published timetable.' : ' Changes reset previous approvals for fresh review.'}
+              </p>
+              {adjustError && <p role="alert" className="text-sm text-red-600">{adjustError}</p>}
+              <SearchableMemberSelect
+                label="Replacement member" value={adjustNewMemberId} onChange={setAdjustNewMemberId} disabled={submittingAdjust}
+                options={(eligibility?.activeMembers || []).filter(m => !adjustSession.assignments.some(a => a.memberId === m.id))
+                  .map(m => ({ value: m.id, label: `${m.firstName} ${m.lastName} (${m.memberCode})` }))}
+              />
+              <button type="button" disabled={submittingAdjust} className="text-left text-sm font-bold text-indigo-600"
+                onClick={() => {
+                  setSwapAssignmentId1(adjustSession.assignments.find(a => a.memberId === adjustOldMemberId)?.id || '');
+                  setSwapAssignmentId2(''); setSwapReason(''); setSwapError(''); setShowSwapModal(true); setAdjustSession(null);
+                }}>Swap with another assigned member instead</button>
 
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Select Replacement Usher (Active Eligible Members Only)
-                </label>
-                <select
-                  value={adjustNewMemberId}
-                  onChange={(e) => setAdjustNewMemberId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 text-xs text-slate-800 dark:text-white"
-                >
-                  <option value="">-- Choose eligible member --</option>
-                  {eligibility?.activeMembers
-                    ?.filter((m) => m.id !== adjustOldMemberId)
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.firstName} {m.lastName} ({m.memberCode})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Reason for Adjustment (Recorded in Audit Trail)
+                  Reason (optional, recorded in audit trail)
                 </label>
                 <textarea
                   rows={2}
@@ -2952,6 +2970,7 @@ export default function AdminTimetablePage() {
               <div className="flex items-center justify-end gap-2.5 pt-2">
                 <button
                   type="button"
+                  disabled={submittingAdjust}
                   onClick={() => setAdjustSession(null)}
                   className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold text-xs"
                 >
@@ -2960,14 +2979,14 @@ export default function AdminTimetablePage() {
                 <button
                   type="button"
                   onClick={handleAdjustAssignment}
-                  disabled={submittingAdjust}
+                  disabled={submittingAdjust || !adjustNewMemberId}
                   className="px-5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs flex items-center gap-1.5 disabled:opacity-50"
                 >
                   <span>{submittingAdjust ? 'Updating...' : 'Confirm Replacement'}</span>
                 </button>
               </div>
             </div>
-          </div>
+          </Modal>
         )}
 
         {/* Modal: Change Supervising Minister */}
@@ -3022,7 +3041,7 @@ export default function AdminTimetablePage() {
               </div>
 
               <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/50 text-[11px] text-amber-900 dark:text-amber-200">
-                Note: Updating the supervising minister resets prior approvals so all 3 designated reviewers can re-verify.
+                {isPublished ? 'Changes appear immediately on the published timetable.' : 'Changes reset previous approvals for fresh review.'}
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -3048,65 +3067,14 @@ export default function AdminTimetablePage() {
 
         {/* Modal: Swap Two Ushers */}
         {showSwapModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-            <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-2xl flex flex-col gap-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
-                    <ArrowLeftRight className="h-5 w-5 text-indigo-500" />
-                    Swap Two Assigned Ushers
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">Select two ushers to exchange their assignments</p>
-                </div>
-                <button
-                  onClick={() => setShowSwapModal(false)}
-                  className="h-8 w-8 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center font-bold"
-                >
-                  ✕
-                </button>
-              </div>
+          <Modal open title="Swap Two Assigned Ushers" onClose={() => { if (!submittingSwap) setShowSwapModal(false); }}>
+            <div className="flex flex-col gap-4">
+              {swapError && <p role="alert" className="text-sm text-red-600">{swapError}</p>}
+              <SearchableMemberSelect label="Usher 1" value={swapAssignmentId1} onChange={next => { setSwapAssignmentId1(next); setSwapAssignmentId2(''); }} disabled={submittingSwap}
+                options={data?.sessions.flatMap(s => s.assignments.map(a => ({ value: a.id, label: `${a.fullName} (${a.memberCode}) — ${s.serviceTitle} ${formatSessionDate(s.serviceDate)} • ${a.position || a.role || 'Usher'}` }))) || []} />
 
-              <div>
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Usher 1
-                </label>
-                <select
-                  value={swapAssignmentId1}
-                  onChange={(e) => setSwapAssignmentId1(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 text-xs text-slate-800 dark:text-white"
-                >
-                  <option value="">-- Choose First Usher --</option>
-                  {data?.sessions?.flatMap((s) =>
-                    s.assignments.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {s.serviceTitle}: {a.fullName} ({a.memberCode})
-                      </option>
-                    )),
-                  )}
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Usher 2
-                </label>
-                <select
-                  value={swapAssignmentId2}
-                  onChange={(e) => setSwapAssignmentId2(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 p-2.5 text-xs text-slate-800 dark:text-white"
-                >
-                  <option value="">-- Choose Second Usher --</option>
-                  {data?.sessions?.flatMap((s) =>
-                    s.assignments
-                      .filter((a) => a.id !== swapAssignmentId1)
-                      .map((a) => (
-                        <option key={a.id} value={a.id}>
-                          {s.serviceTitle}: {a.fullName} ({a.memberCode})
-                        </option>
-                      )),
-                  )}
-                </select>
-              </div>
+              <SearchableMemberSelect label="Usher 2" value={swapAssignmentId2} onChange={setSwapAssignmentId2} disabled={submittingSwap}
+                options={data?.sessions.flatMap(s => s.assignments.filter(a => a.id !== swapAssignmentId1 && a.memberId !== data?.sessions.flatMap(session => session.assignments).find(first => first.id === swapAssignmentId1)?.memberId).map(a => ({ value: a.id, label: `${a.fullName} (${a.memberCode}) — ${s.serviceTitle} ${formatSessionDate(s.serviceDate)} • ${a.position || a.role || 'Usher'}` }))) || []} />
 
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
@@ -3122,13 +3090,13 @@ export default function AdminTimetablePage() {
               </div>
 
               <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/50 text-[11px] text-indigo-900 dark:text-indigo-200">
-                Note: Swapping assignments resets prior approvals so all 3 designated reviewers can re-verify.
+                {isPublished ? 'Changes appear immediately; this timetable remains published.' : 'Swapping assignments resets previous approvals for fresh review.'}
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowSwapModal(false)}
+                  disabled={submittingSwap} onClick={() => setShowSwapModal(false)}
                   className="px-4 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-bold text-xs"
                 >
                   Cancel
@@ -3143,7 +3111,7 @@ export default function AdminTimetablePage() {
                 </button>
               </div>
             </div>
-          </div>
+          </Modal>
         )}
 
         {/* Modal: Update Position / Role */}

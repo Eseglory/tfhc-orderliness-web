@@ -21,6 +21,7 @@ import { TimetableReviewService } from './timetable-review.service';
 import { TimetableEligibilityService } from './timetable-eligibility.service';
 import { TimetableAnalyticsService } from './timetable-analytics.service';
 import { TimetableReviewDecision } from '@prisma/client';
+import { ApiOperation } from '@nestjs/swagger';
 
 // ---------------------------------------------------------------------------
 // Member Timetable Controller
@@ -103,6 +104,7 @@ export class TimetableAdminController {
   }
 
   @Post('admin/adjust')
+  @ApiOperation({ summary: 'Replace an assigned member', description: 'Reviewers and administrators may replace an active member before or after publication. Preserves the slot role and position. Published corrections remain visible and audited; unpublished corrections reset approvals. Duplicate service assignments and loss of required Sunday coverage are rejected.' })
   async adjustAssignment(
     @Body() body: { sessionId: string; existingMemberId: string; newMemberId: string; reason: string },
     @CurrentUser() user: AuthenticatedUser,
@@ -117,6 +119,7 @@ export class TimetableAdminController {
   }
 
   @Post('admin/swap-assignments')
+  @ApiOperation({ summary: 'Swap two assigned members', description: 'Exchanges two distinct members within one timetable version, retaining each slot role and position. Published timetables remain published; unpublished changes reset approvals. Requires reviewer or administrator authorization. Duplicate assignments and loss of required Sunday coverage are rejected.' })
   async swapAssignments(
     @Body() body: { assignmentId1: string; assignmentId2: string; reason?: string },
     @CurrentUser() user: AuthenticatedUser,

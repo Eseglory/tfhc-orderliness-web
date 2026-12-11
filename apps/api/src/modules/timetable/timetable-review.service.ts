@@ -707,7 +707,7 @@ export class TimetableReviewService {
       where: { id: userId },
       include: {
         timetableReviewerDesignations: { where: { active: true } },
-        accessRoles: { include: { role: true } },
+        accessRoles: { include: { role: { include: { permissions: true } } } },
       },
     });
     if (!user) return false;
@@ -718,7 +718,8 @@ export class TimetableReviewService {
       (ar) =>
         ar.role.key === 'SUPER_ADMIN' ||
         ar.role.key === 'TIMETABLE_REVIEWER' ||
-        ar.role.key === 'ADMIN',
+        ar.role.key === 'ADMIN' ||
+        ar.role.permissions.some(({ permission }) => permission === 'timetable.manage' || permission === '*'),
     );
   }
 
@@ -754,7 +755,8 @@ export class TimetableReviewService {
 
   /**
    * Resets prior approvals for a version when a material change (swap, replace, position, minister) occurs.
-   * Modifying an already-approved version resets approval status so all 3 reviewers must independently re-approve.
+   * Unpublished changes require fresh approval. Published corrections remain live
+   * and are recorded by each mutation's audit entry instead of withdrawing the roster.
    */
   private async resetPriorApprovals(
     tx: Prisma.TransactionClient,
@@ -763,6 +765,9 @@ export class TimetableReviewService {
     reason: string,
     actorUserId: string,
   ) {
+    const version = await tx.timetableVersion.findUnique({ where: { id: versionId } });
+    if (version?.status === TimetableVersionStatus.PUBLISHED) return;
+
     const existingReviews = await tx.timetableReview.findMany({
       where: { versionId },
     });
@@ -941,7 +946,7 @@ export class TimetableReviewService {
       return newAssignment;
     });
 
-    this.notifications.notifyReviewers({
+    if (session.version.status !== TimetableVersionStatus.PUBLISHED) this.notifications.notifyReviewers({
       versionId: session.version.id,
       weekLabel: session.version.period?.label || 'Weekly Timetable',
       isResubmission: true,
@@ -962,6 +967,9 @@ export class TimetableReviewService {
     reason?: string;
     actorUserId: string;
   }) {
+    if (params.assignmentId1 === params.assignmentId2) {
+      throw new BadRequestException('Select two different assignments to swap');
+    }
     const isAuth = await this.isAuthorizedReviewerOrAdmin(params.actorUserId);
     if (!isAuth) {
       throw new ForbiddenException('Only designated reviewers or administrators can swap assignments');
@@ -978,6 +986,10 @@ export class TimetableReviewService {
 
     if (!a1 || !a2) {
       throw new NotFoundException('One or both assignments could not be found');
+    }
+
+    if (a1.memberId === a2.memberId) {
+      throw new BadRequestException('Select two different members to swap');
     }
 
     if (a1.session.versionId !== a2.session.versionId) {
@@ -1070,7 +1082,7 @@ export class TimetableReviewService {
       return { assignment1: updated1, assignment2: updated2 };
     });
 
-    this.notifications.notifyReviewers({
+    if (a1.session.version.status !== TimetableVersionStatus.PUBLISHED) this.notifications.notifyReviewers({
       versionId,
       weekLabel: 'Weekly Timetable',
       isResubmission: true,
@@ -1138,7 +1150,7 @@ export class TimetableReviewService {
       return updated;
     });
 
-    this.notifications.notifyReviewers({
+    if (assignment.session.version.status !== TimetableVersionStatus.PUBLISHED) this.notifications.notifyReviewers({
       versionId,
       weekLabel: 'Weekly Timetable',
       isResubmission: true,
@@ -1219,7 +1231,7 @@ export class TimetableReviewService {
       return updatedSession;
     });
 
-    this.notifications.notifyReviewers({
+    if (session.version.status !== TimetableVersionStatus.PUBLISHED) this.notifications.notifyReviewers({
       versionId,
       weekLabel: 'Weekly Timetable',
       isResubmission: true,
