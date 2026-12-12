@@ -12,6 +12,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
+import { planSaturdayRoster, saturdaysInMonth } from './saturday-rotation';
 
 export interface ServiceDefinition {
   sessionKey: string;
@@ -101,6 +102,7 @@ export const WEEKLY_SERVICES: ServiceDefinition[] = [
 
 export interface TimetableConfig {
   quotas: Record<string, number>;
+  saturdayMonthlyMinimum: number;
   maxAssignmentsPerMemberPerWeek: number;
   lookbackWeeks: number;
   fairnessWeight: number; // 0.0 to 1.0
@@ -108,6 +110,7 @@ export interface TimetableConfig {
 }
 
 export const DEFAULT_TIMETABLE_CONFIG: TimetableConfig = {
+  saturdayMonthlyMinimum: 2,
   quotas: {
     TUESDAY_MIDWEEK: MIN_WEEKLY_SERVICE_MEMBERS,
     THURSDAY_DIVINE: MIN_WEEKLY_SERVICE_MEMBERS,
@@ -190,6 +193,7 @@ export class TimetableGeneratorService {
       const parsed = JSON.parse(setting.value);
       return {
         quotas: normalizeQuotas(parsed.quotas),
+        saturdayMonthlyMinimum: Number.isInteger(parsed.saturdayMonthlyMinimum) ? Math.min(4, Math.max(2, parsed.saturdayMonthlyMinimum)) : 2,
         maxAssignmentsPerMemberPerWeek:
           parsed.maxAssignmentsPerMemberPerWeek || DEFAULT_TIMETABLE_CONFIG.maxAssignmentsPerMemberPerWeek,
         lookbackWeeks: parsed.lookbackWeeks || DEFAULT_TIMETABLE_CONFIG.lookbackWeeks,
@@ -202,6 +206,78 @@ export class TimetableGeneratorService {
         quotas: normalizeQuotas(),
       };
     }
+  }
+
+  async updateConfig(input: { quotas?: Record<string, number>; saturdayMonthlyMinimum?: number }, actorUserId: string) {
+    if (!input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some(key => !['quotas', 'saturdayMonthlyMinimum'].includes(key))) {
+      throw new BadRequestException('Provide service staffing numbers and/or the Saturday monthly minimum');
+    }
+    if (input.quotas !== undefined && (!input.quotas || typeof input.quotas !== 'object' || Array.isArray(input.quotas))) {
+      throw new BadRequestException('Service staffing must be an object');
+    }
+    for (const [key, value] of Object.entries(input.quotas || {})) {
+      if (!WEEKLY_SERVICES.some(service => service.sessionKey === key) ||
+        !Number.isInteger(value) || value < minMembersForSession(key) || value > 500) {
+        throw new BadRequestException(`Invalid staffing for ${key}. Use a whole number from ${minMembersForSession(key)} to 500.`);
+      }
+    }
+    if (input.saturdayMonthlyMinimum !== undefined && (!Number.isInteger(input.saturdayMonthlyMinimum) ||
+      input.saturdayMonthlyMinimum < 2 || input.saturdayMonthlyMinimum > 4)) {
+      throw new BadRequestException('Saturday monthly minimum must be a whole number from 2 to 4');
+    }
+    const previous = await this.getConfig();
+    const next = { ...previous, ...input, quotas: { ...previous.quotas, ...input.quotas } };
+    await this.prisma.$transaction(async tx => {
+      await tx.systemSetting.upsert({ where: { key: 'timetable_config' },
+        create: { key: 'timetable_config', value: JSON.stringify(next) }, update: { value: JSON.stringify(next) } });
+      await tx.auditLog.create({ data: { actorUserId, action: 'TIMETABLE_SETTINGS_UPDATED', entity: 'SystemSetting',
+        entityId: 'timetable_config', previousData: previous as unknown as Prisma.InputJsonValue,
+        newData: next as unknown as Prisma.InputJsonValue, reason: 'Updated timetable staffing and Saturday rotation settings' } });
+    });
+    return next;
+  }
+
+  private async getSaturdayMonthData(date: Date, excludeDate?: Date) {
+    const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1));
+    const end = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1));
+    const sessions = await this.prisma.timetableServiceSession.findMany({
+      where: { sessionKey: 'SATURDAY_SEATS', isSpecialEvent: false,
+        serviceDate: { gte: start, lt: end },
+        version: { status: { in: ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED'] }, period: { periodType: 'REGULAR_WEEKLY' } } },
+      include: { assignments: { select: { memberId: true } }, version: { include: { period: true } } },
+    });
+    const memberDates = new Map<string, Set<string>>();
+    const scheduledDates = new Set<string>();
+    for (const session of sessions) {
+      if (session.version.versionNumber !== session.version.period.currentVersion) continue;
+      const key = session.serviceDate.toISOString().slice(0, 10);
+      if (excludeDate && key === excludeDate.toISOString().slice(0, 10)) continue;
+      scheduledDates.add(key);
+      for (const assignment of session.assignments) {
+        const dates = memberDates.get(assignment.memberId) || new Set<string>();
+        dates.add(key); memberDates.set(assignment.memberId, dates);
+      }
+    }
+    return { memberDates, counts: new Map([...memberDates].map(([id, dates]) => [id, dates.size])),
+      scheduledDates, dates: saturdaysInMonth(date) };
+  }
+
+  async getSaturdayProgress(month?: string) {
+    const selected = month || new Date(Date.now() + 3600000).toISOString().slice(0, 7);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(selected)) throw new BadRequestException('Month must use YYYY-MM');
+    const date = new Date(`${selected}-01T00:00:00Z`);
+    const [config, data, active] = await Promise.all([this.getConfig(), this.getSaturdayMonthData(date),
+      this.eligibilityService.getAllActiveMembersForSunday()]);
+    const members = active.map(member => ({ id: member.memberId, name: member.name, memberCode: member.memberCode,
+      assignedCount: data.counts.get(member.memberId) || 0,
+      remaining: Math.max(0, config.saturdayMonthlyMinimum - (data.counts.get(member.memberId) || 0)),
+      dates: [...(data.memberDates.get(member.memberId) || [])].sort(),
+    })).sort((a, b) => b.remaining - a.remaining || a.name.localeCompare(b.name));
+    return { month: selected, monthlyMinimum: config.saturdayMonthlyMinimum,
+      saturdayDates: data.dates.map(day => day.toISOString().slice(0, 10)),
+      members, totalMembers: members.length, targetMet: members.filter(member => member.remaining === 0).length,
+      remainingAssignments: members.reduce((sum, member) => sum + member.remaining, 0) };
   }
 
   /**
@@ -219,7 +295,6 @@ export class TimetableGeneratorService {
     monthlyCounts: Map<string, number>;
     assignedPerSession: Map<string, string[]>;
     supervisingMinisterId?: string;
-    activeChairGroupIds?: Set<string>;
     config: TimetableConfig;
     rng: () => number;
   }): string[] {
@@ -282,15 +357,6 @@ export class TimetableGeneratorService {
           weight *= 2.5;
         } else if (candMonthlyCount === 1) {
           weight *= 1.5;
-        }
-
-        // Preserve Saturday Group A / Group B preference when configured
-        if (
-          params.sessionKey === 'SATURDAY_SEATS' &&
-          params.activeChairGroupIds &&
-          params.activeChairGroupIds.has(cand.memberId)
-        ) {
-          weight *= 1.4;
         }
 
         return { member: cand, weight: Math.max(weight, 0.01) };
@@ -474,6 +540,10 @@ export class TimetableGeneratorService {
       );
     }
 
+    if (config.quotas.SATURDAY_SEATS > sundayPool.length) {
+      throw new BadRequestException(`Saturday seat arrangement requires ${config.quotas.SATURDAY_SEATS} members, but only ${sundayPool.length} active members are available.`);
+    }
+
     const sundayRequired =
       (config.quotas['SUNDAY_SECOND'] ?? MIN_SUNDAY_SERVICE_MEMBERS) +
       (config.quotas['SUNDAY_THIRD'] ?? MIN_SUNDAY_SERVICE_MEMBERS);
@@ -484,8 +554,8 @@ export class TimetableGeneratorService {
     }
 
     for (const service of WEEKLY_SERVICES) {
-      if (service.sessionKey === 'SUNDAY_SECOND' || service.sessionKey === 'SUNDAY_THIRD') {
-        continue; // Sunday staffing is checked against the full active pool above.
+      if (service.sessionKey === 'SUNDAY_SECOND' || service.sessionKey === 'SUNDAY_THIRD' || service.sessionKey === 'SATURDAY_SEATS') {
+        continue; // Full active-pool staffing is checked against the full active pool above.
       }
       const reqCount = config.quotas[service.sessionKey] ?? MIN_WEEKLY_SERVICE_MEMBERS;
       if (reqCount > eligibleMembers.length) {
@@ -582,27 +652,17 @@ export class TimetableGeneratorService {
       });
     }
 
-    // Load Saturday Chair Arrangement Group A/B parity if configured
-    const activeChairGroupIds = new Set<string>();
-    const chairSetting = await this.prisma.systemSetting?.findUnique({
-      where: { key: 'timetable_chair_groups' },
-    }).catch(() => null);
-    if (chairSetting?.value) {
-      try {
-        const parsedChair = JSON.parse(chairSetting.value);
-        const baseline = new Date(Date.UTC(2026, 10, 23));
-        const diffWeeks = Math.floor((weekMonday.getTime() - baseline.getTime()) / (7 * 86400000));
-        const isGroupA = Math.abs(diffWeeks) % 2 === 0;
-        const groupList = isGroupA ? parsedChair.groupA : parsedChair.groupB;
-        if (Array.isArray(groupList)) {
-          for (const id of groupList) {
-            if (typeof id === 'string') activeChairGroupIds.add(id);
-          }
-        }
-      } catch {
-        // Ignore malformed chair group JSON
-      }
-    }
+    // Saturday follows the actual Saturday calendar month, including month-crossing weeks.
+    const saturdayDate = new Date(weekMonday);
+    saturdayDate.setUTCDate(saturdayDate.getUTCDate() + 5);
+    const saturdayMonth = await this.getSaturdayMonthData(saturdayDate, saturdayDate);
+    const saturdayPlan = planSaturdayRoster({
+      memberIds: shuffleWithRng(sundayPool, rng).sort((a, b) => (pastCounts.get(a.memberId) || 0) - (pastCounts.get(b.memberId) || 0)).map(m => m.memberId),
+      counts: saturdayMonth.counts,
+      remainingSaturdays: saturdayMonth.dates.filter(date => date >= saturdayDate && !saturdayMonth.scheduledDates.has(date.toISOString().slice(0, 10))).length,
+      monthlyMinimum: config.saturdayMonthlyMinimum,
+      minimumStaffing: config.quotas.SATURDAY_SEATS,
+    });
 
     // 5. Schedule Sunday FIRST so EVERY active eligible member is guaranteed a Sunday assignment
     //    and both SUNDAY_SECOND and SUNDAY_THIRD satisfy >= 8 (and their quotas).
@@ -733,18 +793,18 @@ export class TimetableGeneratorService {
     }
 
     // 6. Schedule Tuesday, Thursday, and Saturday services (each >= 8)
-    for (const service of WEEKLY_SERVICES) {
+    for (const service of [...WEEKLY_SERVICES].sort((a, b) => a.sessionKey === 'SATURDAY_SEATS' ? -1 : b.sessionKey === 'SATURDAY_SEATS' ? 1 : 0)) {
       if (service.sessionKey === 'SUNDAY_SECOND' || service.sessionKey === 'SUNDAY_THIRD') {
         continue;
       }
 
-      const required = Math.max(
+      const required = service.sessionKey === 'SATURDAY_SEATS' ? saturdayPlan.required : Math.max(
         MIN_WEEKLY_SERVICE_MEMBERS,
         config.quotas[service.sessionKey] ?? service.defaultUshers,
       );
       requiredPerSession.set(service.sessionKey, required);
 
-      const selected = this.selectMembersForSession({
+      const selected = service.sessionKey === 'SATURDAY_SEATS' ? saturdayPlan.members : this.selectMembersForSession({
         sessionKey: service.sessionKey,
         targetCount: required,
         alreadyAssigned: [],
@@ -754,10 +814,13 @@ export class TimetableGeneratorService {
         monthlyCounts,
         assignedPerSession,
         supervisingMinisterId: assignedMinisters.get(service.sessionKey),
-        activeChairGroupIds: service.sessionKey === 'SATURDAY_SEATS' ? activeChairGroupIds : undefined,
         config,
         rng,
       });
+
+      if (service.sessionKey === 'SATURDAY_SEATS') {
+        for (const id of selected) currentWeekAssignments.set(id, (currentWeekAssignments.get(id) || 0) + 1);
+      }
 
       // Ensure Lead Usher (index 0) is not the session's supervising minister when alternatives exist
       const sessionMinisterId = assignedMinisters.get(service.sessionKey);
@@ -810,7 +873,13 @@ export class TimetableGeneratorService {
           ]
         : [];
 
+    if (saturdayPlan.unreachable.length) workloadWarnings.push(
+      `${saturdayPlan.unreachable.length} member(s) cannot reach ${config.saturdayMonthlyMinimum} Saturday assignments in the remaining dates this month. They are prioritized now; review the monthly Saturday progress.`,
+    );
     const metadata: Prisma.InputJsonValue = {
+      saturdayMonthlyMinimum: config.saturdayMonthlyMinimum,
+      saturdayRequired: saturdayPlan.required,
+      saturdayMonthlyShortfallMemberIds: saturdayPlan.unreachable,
       workloadWarnings,
       seed,
       generationType: params.generationType,

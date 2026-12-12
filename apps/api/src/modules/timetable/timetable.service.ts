@@ -172,7 +172,7 @@ export class TimetableService {
 
     const version = period.versions[0];
     const myAssignments: any[] = [];
-    const chairArrangement = await this.getSaturdayChairGroups(period.weekStart);
+    const chairArrangement = null;
 
     const formatTimeOnly = (d: Date | string | null | undefined) => {
       if (!d) return '';
@@ -467,7 +467,7 @@ export class TimetableService {
       } : undefined,
     }));
 
-    const chairArrangement = await this.getSaturdayChairGroups(period.weekStart);
+    const chairArrangement = null;
 
     const formattedSessions = version.sessions.map((s) => {
       const min = s.supervisingMinister;

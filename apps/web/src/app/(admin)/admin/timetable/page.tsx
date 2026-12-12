@@ -45,6 +45,7 @@ import { AdminLayoutShell } from '../../../../components/admin/AdminLayoutShell'
 import { fetchApi, ApiError } from '../../../../lib/api';
 import { useAuth } from '../../../../lib/auth';
 import { PageLoader, Modal } from '../../../../components/ui';
+import { TimetableSettingsPanel } from '../../../../components/admin/TimetableSettingsPanel';
 import { SearchableMemberSelect } from '../../../../components/ui/SearchableMemberSelect';
 
 interface TimetableAssignment {
@@ -213,7 +214,7 @@ function formatSessionTime(start?: string | Date, end?: string | Date): string {
 
 export default function AdminTimetablePage() {
   const { user, can } = useAuth();
-  const [activeTab, setActiveTab] = useState<'current' | 'eligibility' | 'reviewers' | 'history' | 'analytics' | 'special_events' | 'monthly_rotation' | 'chair_groups'>('current');
+  const [activeTab, setActiveTab] = useState<'current' | 'eligibility' | 'reviewers' | 'history' | 'analytics' | 'special_events' | 'monthly_rotation' | 'settings'>('current');
   const [detailedSession, setDetailedSession] = useState<TimetableSession | null>(null);
   const [selectedPeriodOption, setSelectedPeriodOption] = useState<string>('CURRENT');
   const [data, setData] = useState<CurrentTimetableResponse | null>(null);
@@ -242,6 +243,8 @@ export default function AdminTimetablePage() {
   const [submittingAdjust, setSubmittingAdjust] = useState(false);
 
   const [adjustError, setAdjustError] = useState('');
+  const [replacementMembers, setReplacementMembers] = useState<Array<{ id: string; name: string; memberCode: string }>>([]);
+  const [loadingReplacementMembers, setLoadingReplacementMembers] = useState(false);
 
   // Supervising Minister state
   const [ministers, setMinisters] = useState<Array<{ id: string; firstName: string; lastName: string; roleInUnit: string }>>([]);
@@ -282,13 +285,6 @@ export default function AdminTimetablePage() {
   const [monthlyFilter, setMonthlyFilter] = useState<'ALL' | 'TARGET_MET' | 'ONE_MORE_NEEDED' | 'NOT_YET_SCHEDULED'>('ALL');
   const [monthlySearch, setMonthlySearch] = useState('');
 
-  // Saturday Chair Arrangement Groups state
-  const [chairGroupsData, setChairGroupsData] = useState<any>(null);
-  const [loadingChair, setLoadingChair] = useState(false);
-  const [savingChair, setSavingChair] = useState(false);
-  const [newMemberA, setNewMemberA] = useState('');
-  const [newMemberB, setNewMemberB] = useState('');
-
   // Notify Reviewers state
   const [sendingReviewReminders, setSendingReviewReminders] = useState(false);
 
@@ -314,38 +310,6 @@ export default function AdminTimetablePage() {
       setLoadingMonthly(false);
     }
   }, []);
-
-  // Load Saturday Chair Arrangement teams
-  const loadChairGroups = useCallback(async () => {
-    setLoadingChair(true);
-    try {
-      const res = await fetchApi<any>('/timetable/admin/chair-groups');
-      setChairGroupsData(res);
-    } catch (err) {
-      console.error('Failed to load chair groups', err);
-    } finally {
-      setLoadingChair(false);
-    }
-  }, []);
-
-  // Save Saturday Chair Arrangement teams
-  const handleSaveChairGroups = async (groupAIds: string[], groupBIds: string[]) => {
-    setSavingChair(true);
-    setActionSuccess('');
-    setError('');
-    try {
-      const res = await fetchApi<any>('/timetable/admin/chair-groups', {
-        method: 'POST',
-        body: JSON.stringify({ groupA: groupAIds, groupB: groupBIds }),
-      });
-      setChairGroupsData(res);
-      setActionSuccess('Saturday Chair Arrangement teams saved successfully!');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save chair teams');
-    } finally {
-      setSavingChair(false);
-    }
-  };
 
   // Notify all 4 approvers (email + in-app)
   const handleNotifyReviewers = async () => {
@@ -402,12 +366,16 @@ export default function AdminTimetablePage() {
       sessions, reviews: ver.reviews || [] } : previous);
   };
 
-  const openMemberEditor = (session: TimetableSession, memberId: string) => {
+  const openMemberEditor = async (session: TimetableSession, memberId: string) => {
     setAdjustSession(session);
     setAdjustOldMemberId(memberId);
     setAdjustNewMemberId('');
     setAdjustReason('');
     setAdjustError('');
+    setReplacementMembers([]); setLoadingReplacementMembers(true);
+    try { setReplacementMembers(await fetchApi('/timetable/admin/assignment-members')); }
+    catch (err) { setAdjustError(err instanceof Error ? err.message : 'Could not load active members. Close and retry.'); }
+    finally { setLoadingReplacementMembers(false); }
   };
 
   // Load eligibility stats
@@ -473,11 +441,10 @@ export default function AdminTimetablePage() {
       loadHistory(),
       loadMinisters(),
       loadMonthlyRotation(),
-      loadChairGroups(),
     ]).finally(() => {
       setLoading(false);
     });
-  }, [loadCurrent, loadEligibility, loadHistory, loadMinisters, loadMonthlyRotation, loadChairGroups]);
+  }, [loadCurrent, loadEligibility, loadHistory, loadMinisters, loadMonthlyRotation]);
 
   const handleGenerate = async () => {
     if (!confirm(`Generate ushering timetable for ${targetWeekOption === 'CURRENT' ? 'the CURRENT week' : 'NEXT week'}?`)) {
@@ -1069,17 +1036,17 @@ export default function AdminTimetablePage() {
           </button>
 
           <button
-            onClick={() => { setActiveTab('chair_groups'); setDetailedSession(null); loadChairGroups(); }}
+            onClick={() => { setActiveTab('settings'); setDetailedSession(null); }}
             className={`pb-3 text-sm font-bold border-b-2 transition-colors flex items-center gap-2 whitespace-nowrap cursor-pointer ${
-              activeTab === 'chair_groups'
+              activeTab === 'settings'
                 ? 'border-red-600 text-red-600 dark:text-red-400'
                 : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
             }`}
           >
             <Armchair className="h-4 w-4" />
-            <span>Saturday Chair Teams</span>
+            <span>Staffing & Saturday</span>
             <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-purple-100 dark:bg-purple-950 text-purple-800 dark:text-purple-300">
-              Group A & B
+              Settings
             </span>
           </button>
 
@@ -1560,17 +1527,17 @@ export default function AdminTimetablePage() {
                               </div>
                               <div className="min-w-0">
                                 <p className="text-xs font-extrabold text-purple-950 dark:text-purple-100 truncate">
-                                  {detailedSession.chairArrangement?.groupName || 'Group A (Week 1)'}
+                                  {detailedSession.assignments.length} assigned members
                                 </p>
-                                <p className="text-[10px] text-purple-700 dark:text-purple-300">Alternating Team</p>
+                                <p className="text-[10px] text-purple-700 dark:text-purple-300">Individual assignments</p>
                               </div>
                             </div>
                           </div>
                           <button
-                            onClick={() => { setActiveTab('chair_groups'); loadChairGroups(); }}
+                            onClick={() => { setActiveTab('settings'); }}
                             className="mt-2 text-left text-[11px] font-bold text-purple-800 dark:text-purple-300 hover:underline cursor-pointer"
                           >
-                            Manage Teams →
+                            Monthly progress →
                           </button>
                         </div>
                       ) : (
@@ -1848,23 +1815,23 @@ export default function AdminTimetablePage() {
                                 <div>
                                   <div className="flex items-center gap-2">
                                     <span className="text-xs font-black text-purple-950 dark:text-purple-100">
-                                      Saturday Chair Arrangement: {session.chairArrangement?.groupName || 'Group A (Alternating Team)'}
+                                      Saturday Chair Arrangement: {session.assignments.length} members
                                     </span>
                                     <span className="px-2 py-0.5 rounded text-[10px] font-black bg-purple-200 text-purple-800 uppercase">
-                                      Responsible Team
+                                      Individual roster
                                     </span>
                                   </div>
                                   <p className="text-[11px] text-purple-800/80 dark:text-purple-300/80 mt-0.5">
-                                    {session.chairArrangement?.note || 'Alternating seat arrangement group responsible for preparing sanctuary chairs.'}
+                                    Scheduled individually with a monthly minimum of two Saturdays per member.
                                   </p>
                                 </div>
                               </div>
 
                               <button
-                                onClick={() => { setActiveTab('chair_groups'); loadChairGroups(); }}
+                                onClick={() => { setActiveTab('settings'); }}
                                 className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs transition-colors shrink-0 cursor-pointer"
                               >
-                                Manage Chair Teams →
+                                Monthly progress →
                               </button>
                             </div>
                           )}
@@ -1943,6 +1910,13 @@ export default function AdminTimetablePage() {
                 )}
               </>
             )}
+          </div>
+        )}
+
+        {activeTab === 'current' && data?.version?.metadata?.workloadWarnings?.length > 0 && (
+          <div role="status" className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            <p className="font-bold mb-2">Staffing notes</p>
+            <ul className="list-disc pl-5">{data?.version?.metadata.workloadWarnings.map((warning: string) => <li key={warning}>{warning}</li>)}</ul>
           </div>
         )}
 
@@ -2622,221 +2596,9 @@ export default function AdminTimetablePage() {
           </div>
         )}
 
-        {/* Tab 8: Saturday Chair Arrangement (Group A and Group B) */}
-        {activeTab === 'chair_groups' && (
-          <div className="flex flex-col gap-6">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm">
-              <div>
-                <h2 className="text-xl font-black text-slate-900 dark:text-white flex items-center gap-2">
-                  <Armchair className="h-6 w-6 text-purple-600" />
-                  Saturday Chair Arrangement (Two Alternating Teams)
-                </h2>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-                  Dedicated Saturday seat arrangement teams that alternate weekly (Group A on Week 1, Group B on Week 2). Managed separately from ordinary ushering positions.
-                </p>
-              </div>
-
-              <button
-                onClick={loadChairGroups}
-                disabled={loadingChair}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors shrink-0"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${loadingChair ? 'animate-spin' : ''}`} />
-                <span>Refresh Teams</span>
-              </button>
-            </div>
-
-            {/* Current Turn Notification Banner */}
-            <div className="p-4 rounded-2xl bg-gradient-to-r from-purple-500/15 via-indigo-500/10 to-transparent border border-purple-300 dark:border-purple-800 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-purple-600 text-white flex items-center justify-center font-bold shrink-0">
-                  <Armchair className="h-5 w-5" />
-                </div>
-                <div>
-                  <span className="text-[10px] font-black uppercase tracking-wider text-purple-700 dark:text-purple-300">
-                    Active Rotation Schedule
-                  </span>
-                  <h3 className="text-base font-extrabold text-purple-950 dark:text-purple-100">
-                    This Week on Duty: {chairGroupsData?.activeGroupName || 'Group A'}
-                  </h3>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                    Teams alternate automatically each Saturday. Group A: {chairGroupsData?.groupA?.length || 0} members • Group B: {chairGroupsData?.groupB?.length || 0} members.
-                  </p>
-                </div>
-              </div>
-
-              <span className="px-3 py-1 rounded-full text-xs font-extrabold bg-purple-600 text-white uppercase tracking-wider shrink-0">
-                Alternating Weekly
-              </span>
-            </div>
-
-            {/* Side-by-side Group A and Group B Management Cards */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              {/* Group A Card */}
-              <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col gap-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                  <div className="flex items-center gap-2">
-                    <span className="w-7 h-7 rounded-lg bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300 flex items-center justify-center font-black text-xs">
-                      A
-                    </span>
-                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                      Group A Team ({chairGroupsData?.groupA?.length || 0} Members)
-                    </h3>
-                  </div>
-                  {chairGroupsData?.activeGroup === 'GROUP_A' && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 uppercase tracking-wider">
-                      On Duty This Saturday
-                    </span>
-                  )}
-                </div>
-
-                {/* Add Member Dropdown for Group A */}
-                <div className="flex gap-2">
-                  <select
-                    value={newMemberA}
-                    onChange={(e) => setNewMemberA(e.target.value)}
-                    className="flex-1 p-2 rounded-xl text-xs border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  >
-                    <option value="">Select member to add to Group A...</option>
-                    {(eligibility?.activeMembers || [])
-                      .filter((m) => !(chairGroupsData?.groupA || []).some((gm: any) => gm.id === m.id))
-                      .map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.firstName} {m.lastName} ({m.memberCode})
-                        </option>
-                      ))}
-                  </select>
-                  <button
-                    onClick={() => {
-                      if (!newMemberA) return;
-                      const updatedA = [...(chairGroupsData?.groupA || []).map((m: any) => m.id), newMemberA];
-                      const currentB = (chairGroupsData?.groupB || []).map((m: any) => m.id);
-                      handleSaveChairGroups(updatedA, currentB);
-                      setNewMemberA('');
-                    }}
-                    disabled={!newMemberA || savingChair}
-                    className="px-3 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:bg-slate-200 text-white font-bold text-xs shrink-0 cursor-pointer"
-                  >
-                    + Add to Team
-                  </button>
-                </div>
-
-                {/* Member Roster for Group A */}
-                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                  {(chairGroupsData?.groupA || []).map((m: any) => (
-                    <div
-                      key={m.id}
-                      className="flex items-center justify-between p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 text-xs"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden flex items-center justify-center font-bold text-[11px] shrink-0">
-                          {m.profilePhotoUrl ? <img src={m.profilePhotoUrl} alt="" className="w-full h-full object-cover" /> : (m.firstName || m.name || m.fullName || 'M').charAt(0)}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-bold text-slate-900 dark:text-white truncate">{m.fullName || `${m.firstName} ${m.lastName}`}</p>
-                          <p className="text-[10px] text-slate-400">{m.memberCode}</p>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => {
-                          const updatedA = (chairGroupsData?.groupA || []).filter((gm: any) => gm.id !== m.id).map((gm: any) => gm.id);
-                          const currentB = (chairGroupsData?.groupB || []).map((gm: any) => gm.id);
-                          handleSaveChairGroups(updatedA, currentB);
-                        }}
-                        disabled={savingChair}
-                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                        title="Remove from Group A"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              {/* Group B Card */}
-              <div className="p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 shadow-sm flex flex-col gap-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                  <div className="flex items-center gap-2">
-                    <span className="w-7 h-7 rounded-lg bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 flex items-center justify-center font-black text-xs">
-                      B
-                    </span>
-                    <h3 className="text-base font-extrabold text-slate-900 dark:text-white">
-                      Group B Team ({chairGroupsData?.groupB?.length || 0} Members)
-                    </h3>
-                  </div>
-                  {chairGroupsData?.activeGroup === 'GROUP_B' && (
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 uppercase tracking-wider">
-                      On Duty This Saturday
-                    </span>
-                  )}
-                </div>
-
-                {/* Add Member Dropdown for Group B */}
-                <div className="flex gap-2">
-                  <select
-                    value={newMemberB}
-                    onChange={(e) => setNewMemberB(e.target.value)}
-                    className="flex-1 p-2 rounded-xl text-xs border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white"
-                  >
-                    <option value="">Select member to add to Group B...</option>
-                    {(eligibility?.activeMembers || [])
-                      .filter((m) => !(chairGroupsData?.groupB || []).some((gm: any) => gm.id === m.id))
-                      .map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.firstName} {m.lastName} ({m.memberCode})
-                        </option>
-                      ))}
-                  </select>
-                  <button
-                    onClick={() => {
-                      if (!newMemberB) return;
-                      const currentA = (chairGroupsData?.groupA || []).map((m: any) => m.id);
-                      const updatedB = [...(chairGroupsData?.groupB || []).map((m: any) => m.id), newMemberB];
-                      handleSaveChairGroups(currentA, updatedB);
-                      setNewMemberB('');
-                    }}
-                    disabled={!newMemberB || savingChair}
-                    className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 text-white font-bold text-xs shrink-0 cursor-pointer"
-                  >
-                    + Add to Team
-                  </button>
-                </div>
-
-                {/* Member Roster for Group B */}
-                <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
-                  {(chairGroupsData?.groupB || []).map((m: any) => (
-                    <div
-                      key={m.id}
-                      className="flex items-center justify-between p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 text-xs"
-                    >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-7 h-7 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden flex items-center justify-center font-bold text-[11px] shrink-0">
-                          {m.profilePhotoUrl ? <img src={m.profilePhotoUrl} alt="" className="w-full h-full object-cover" /> : (m.firstName || m.name || m.fullName || 'M').charAt(0)}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-bold text-slate-900 dark:text-white truncate">{m.fullName || `${m.firstName} ${m.lastName}`}</p>
-                          <p className="text-[10px] text-slate-400">{m.memberCode}</p>
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => {
-                          const currentA = (chairGroupsData?.groupA || []).map((gm: any) => gm.id);
-                          const updatedB = (chairGroupsData?.groupB || []).filter((gm: any) => gm.id !== m.id).map((gm: any) => gm.id);
-                          handleSaveChairGroups(currentA, updatedB);
-                        }}
-                        disabled={savingChair}
-                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                        title="Remove from Group B"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </div>
+        {/* Timetable staffing settings and Saturday progress */}
+        {activeTab === 'settings' && (
+          <TimetableSettingsPanel canManage={Boolean(can('timetable.manage') || user?.isSuperAdmin)} />
         )}
 
         {/* Modal: Submit Review */}
@@ -2943,10 +2705,11 @@ export default function AdminTimetablePage() {
                 {isPublished ? ' Changes appear immediately on the published timetable.' : ' Changes reset previous approvals for fresh review.'}
               </p>
               {adjustError && <p role="alert" className="text-sm text-red-600">{adjustError}</p>}
+              {loadingReplacementMembers && <p role="status" className="text-sm text-slate-500">Loading active members…</p>}
               <SearchableMemberSelect
-                label="Replacement member" value={adjustNewMemberId} onChange={setAdjustNewMemberId} disabled={submittingAdjust}
-                options={(eligibility?.activeMembers || []).filter(m => !adjustSession.assignments.some(a => a.memberId === m.id))
-                  .map(m => ({ value: m.id, label: `${m.firstName} ${m.lastName} (${m.memberCode})` }))}
+                label="Replacement member" value={adjustNewMemberId} onChange={setAdjustNewMemberId} disabled={submittingAdjust || loadingReplacementMembers}
+                options={replacementMembers.filter(m => !adjustSession.assignments.some(a => a.memberId === m.id))
+                  .map(m => ({ value: m.id, label: `${m.name} (${m.memberCode})` }))}
               />
               <button type="button" disabled={submittingAdjust} className="text-left text-sm font-bold text-indigo-600"
                 onClick={() => {

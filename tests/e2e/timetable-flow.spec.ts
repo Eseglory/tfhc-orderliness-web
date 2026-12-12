@@ -41,7 +41,7 @@ test.describe('TFHC Timetable End-to-End Browser Flow & UI Specification Verific
     await expect(tabs.getByRole('button', { name: /Member Eligibility/ })).toBeVisible();
     await expect(tabs.getByRole('button', { name: /Reviewer Management/ })).toBeVisible();
     await expect(tabs.getByRole('button', { name: /Monthly Rotation/ })).toBeVisible();
-    await expect(tabs.getByRole('button', { name: /Saturday Chair Teams/ })).toBeVisible();
+    await expect(tabs.getByRole('button', { name: /Staffing & Saturday/ })).toBeVisible();
     await expect(tabs.getByRole('button', { name: /Version History/ })).toBeVisible();
     await expect(tabs.getByRole('button', { name: /Analytics & Reports/ })).toBeVisible();
     await expect(tabs.getByRole('button', { name: /Special Events/ })).toBeVisible();
@@ -95,11 +95,11 @@ test.describe('TFHC Timetable End-to-End Browser Flow & UI Specification Verific
     await expect(main.getByText('Compliance Rate', { exact: true })).toBeVisible();
     await page.screenshot({ path: path.join(ARTIFACT_DIR, 'today_monthly_rotation_tab.png'), fullPage: true });
 
-    // 9. Verify Saturday Chair Teams Tab
-    await tabs.getByRole('button', { name: /Saturday Chair Teams/ }).click();
-    await expect(main.getByText(/Saturday Chair Arrangement/)).toBeVisible({ timeout: 5000 });
-    await expect(main.getByText(/Group A Team/)).toBeVisible();
-    await expect(main.getByText(/Group B Team/)).toBeVisible();
+    // 9. Verify Staffing & Saturday Tab
+    await tabs.getByRole('button', { name: /Staffing & Saturday/ }).click();
+    await expect(main.getByRole('heading', { name: 'Timetable settings' })).toBeVisible({ timeout: 5000 });
+    await expect(main.getByRole('heading', { name: 'Saturday monthly progress' })).toBeVisible();
+    await expect(main.getByRole('spinbutton', { name: 'Saturday assignments per member per month' })).toBeVisible();
     await page.screenshot({ path: path.join(ARTIFACT_DIR, 'today_chair_groups_tab.png'), fullPage: true });
 
     // 10. Verify Analytics & Reports Tab

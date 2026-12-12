@@ -16,7 +16,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthenticatedUser } from '../auth/jwt.strategy';
 import { RequirePermissions } from '../../common/rbac/permissions.decorator';
 import { TimetableService } from './timetable.service';
-import { TimetableGeneratorService } from './timetable-generator.service';
+import { TimetableGeneratorService, DEFAULT_TIMETABLE_CONFIG } from './timetable-generator.service';
 import { TimetableReviewService } from './timetable-review.service';
 import { TimetableEligibilityService } from './timetable-eligibility.service';
 import { TimetableAnalyticsService } from './timetable-analytics.service';
@@ -251,6 +251,36 @@ export class TimetableAdminController {
   @RequirePermissions('timetable.read')
   async getChairGroups(@Query('weekDate') weekDate?: string) {
     return this.timetableService.getSaturdayChairGroups(weekDate);
+  }
+
+  @Get('admin/settings')
+  @RequirePermissions('timetable.read')
+  @ApiOperation({ summary: 'Read timetable settings and default staffing', description: 'Default floors: Tuesday, Thursday and Saturday 8; Sunday services 15 each; Saturday assignments per active member per month 2. Saturday staffing automatically grows to meet the monthly target.' })
+  async getSettings() {
+    return { config: await this.generator.getConfig(), defaults: DEFAULT_TIMETABLE_CONFIG };
+  }
+
+  @Get('admin/assignment-members')
+  @RequirePermissions('timetable.read')
+  @ApiOperation({ summary: 'Active members available for manual timetable replacement', description: 'Returns id, name and memberCode for active members, including members without app engagement. The mutation still checks authorization, active status and duplicate assignments.' })
+  async getAssignmentMembers() {
+    return (await this.eligibilityService.getAllActiveMembersForSunday()).map(member => ({
+      id: member.memberId, name: member.name, memberCode: member.memberCode,
+    }));
+  }
+
+  @Patch('admin/settings')
+  @RequirePermissions('timetable.manage')
+  @ApiOperation({ summary: 'Update timetable staffing settings', description: 'Audited settings apply to subsequent generation only. Accepts quotas (known service keys, integer from default floor to 500) and saturdayMonthlyMinimum (integer 2–4). Does not rewrite published assignments. Requires timetable.manage.' })
+  async updateSettings(@Body() body: { quotas?: Record<string, number>; saturdayMonthlyMinimum?: number }, @CurrentUser() user: AuthenticatedUser) {
+    return this.generator.updateConfig(body, user.userId);
+  }
+
+  @Get('admin/saturday-progress')
+  @RequirePermissions('timetable.read')
+  @ApiOperation({ summary: 'Monthly Saturday assignment progress', description: 'Optional month YYYY-MM, defaults to the current WAT month. Counts distinct Saturdays per active member from current draft, pending, approved and published regular timetables. Superseded/rejected versions and special events do not count. These are scheduled assignments, not attendance.' })
+  async getSaturdayProgress(@Query('month') month?: string) {
+    return this.generator.getSaturdayProgress(month);
   }
 
   @Post('admin/chair-groups')

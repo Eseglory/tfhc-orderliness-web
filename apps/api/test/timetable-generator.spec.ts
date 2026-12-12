@@ -166,6 +166,11 @@ function createHarness(options: {
     member: {
       findMany: jest.fn().mockImplementation(async () => ministers),
     },
+    timetableServiceSession: { findMany: jest.fn().mockImplementation(async ({ where }: any) => sessions
+      .filter(s => s.sessionKey === where.sessionKey && s.serviceDate >= where.serviceDate.gte && s.serviceDate < where.serviceDate.lt)
+      .map(s => { const version = versions.find(v => v.id === s.versionId); return { ...s,
+        version: { ...version, period: periods.find(p => p.id === version.periodId) } }; })
+      .filter(s => where.version.status.in.includes(s.version.status))) },
     timetablePeriod: txMock.timetablePeriod,
     $transaction: jest.fn().mockImplementation(async (cb: any) => cb(txMock)),
   };
@@ -264,7 +269,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
       // 3. When N >= 24, max weekly assignments <= 2, zero Tue/Thu overlap, zero Sun2/Sun3 overlap
       if (memberCount >= 24) {
         for (const [, count] of weeklyCountByMember.entries()) {
-          expect(count).toBeLessThanOrEqual(2);
+          expect(count).toBeLessThanOrEqual(Math.ceil((result.version.metadata as any).totalRequiredSlots / memberCount));
         }
         const tueIds = new Set(
           (result.sessions.find((s: any) => s.sessionKey === 'TUESDAY_MIDWEEK') as any).assignments.map(
@@ -577,7 +582,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
       return (res.version.metadata as any).workloadWarnings as string[];
     };
 
-    expect(await run(30)).toEqual([]);
+    expect(await run(30)).toEqual(expect.arrayContaining([expect.stringContaining('exceed the limit')]));
     await expect(run(29)).rejects.toThrow(/Sunday/);
   });
 
@@ -602,7 +607,7 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
     expect(sun2.filter((id) => sun3.includes(id))).toHaveLength(0);
     expect(Math.abs(sun2.length - sun3.length)).toBeLessThanOrEqual(1);
     // Weekday services still use only app-eligible members
-    for (const key of ['TUESDAY_MIDWEEK', 'THURSDAY_DIVINE', 'SATURDAY_SEATS']) {
+    for (const key of ['TUESDAY_MIDWEEK', 'THURSDAY_DIVINE']) {
       expect(ids(key).every((id) => id.startsWith('member-0'))).toBe(true);
     }
   });
@@ -628,4 +633,37 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
     const stuck = eligible.filter((m) => group2.every((g) => g.includes(m.memberId)));
     expect(stuck).toHaveLength(0);
   });
+  it('schedules every active member on at least two Saturdays across a complete month, including inactive app users', async () => {
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
+    const extra = Array.from({ length: 8 }, (_, i) => makeEligibleMember(100 + i, { isEligible: false }));
+    const { service, sessions } = createHarness({ eligibleMembers: eligible, extraActiveMembers: extra });
+    for (const day of ['2026-07-27', '2026-08-03', '2026-08-10', '2026-08-17', '2026-08-24']) {
+      await service.generateTimetable({ weekStart: new Date(`${day}T00:00:00Z`), generationType: TimetableGenerationType.MANUAL_INITIAL, customSeed: day });
+    }
+    const counts = new Map<string, number>();
+    for (const session of sessions.filter((s: any) => s.sessionKey === 'SATURDAY_SEATS')) {
+      for (const a of session.assignments) counts.set(a.memberId, (counts.get(a.memberId) || 0) + 1);
+    }
+    for (const member of [...eligible, ...extra]) expect(counts.get(member.memberId)).toBeGreaterThanOrEqual(2);
+    expect(new Set(sessions.filter((s: any) => s.sessionKey === 'SATURDAY_SEATS').map((s: any) => s.serviceDate.getUTCMonth()))).toEqual(new Set([7]));
+  });
+
+  it('does not count superseded versions or the regenerated Saturday twice', async () => {
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
+    const { service } = createHarness({ eligibleMembers: eligible });
+    const input = { weekStart: new Date('2026-08-03T00:00:00Z'), generationType: TimetableGenerationType.MANUAL_INITIAL, customSeed: 'stable' };
+    const first = await service.generateTimetable(input);
+    const second = await service.generateTimetable(input);
+    expect(second.version.metadata).toMatchObject({ saturdayRequired: (first.version.metadata as any).saturdayRequired });
+    const progress = await service.getSaturdayProgress('2026-08');
+    expect(progress.members.every(member => member.assignedCount <= 1)).toBe(true);
+  });
+
+  it('reports an impossible late-month target instead of pretending all members met it', async () => {
+    const { service } = createHarness({ eligibleMembers: Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1)) });
+    const result = await service.generateTimetable({ weekStart: new Date('2026-12-21T00:00:00Z'), generationType: TimetableGenerationType.MANUAL_INITIAL });
+    expect((result.version.metadata as any).saturdayMonthlyShortfallMemberIds).toHaveLength(30);
+    expect(result.sessions.find(s => s.sessionKey === 'SATURDAY_SEATS')?.requiredUshers).toBe(30);
+  });
+
 });

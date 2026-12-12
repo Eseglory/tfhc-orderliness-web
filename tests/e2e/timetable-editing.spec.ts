@@ -1,6 +1,6 @@
 import { test, expect, Page } from '@playwright/test';
 
-async function fixture(page: Page, status: string, reject = false, failRefresh = false) {
+async function fixture(page: Page, status: string, reject = false, failRefresh = false, saturday = false) {
   const user = { userId: 'admin', email: 'editor@example.test', role: 'ADMIN', isSuperAdmin: true, permissions: ['*'], accessRoles: [], firstName: 'Editor' };
   const members = [
     { id: 'm1', firstName: 'Ada', lastName: 'First', memberCode: '001' },
@@ -12,6 +12,9 @@ async function fixture(page: Page, status: string, reject = false, failRefresh =
     { id: 's1', serviceTitle: 'Midweek service', serviceDate: '2026-12-09', startTime: '18:00', endTime: '20:00', locationName: 'Main Hall', requiredUshers: 1, assignments: [assignment(members[0], 'a1')] },
     { id: 's2', serviceTitle: 'Sunday service', serviceDate: '2026-12-13', startTime: '09:00', endTime: '11:00', locationName: 'Main Hall', requiredUshers: 1, assignments: [assignment(members[1], 'a2')] },
   ], reviewers: [], reviews: [], isReviewer: true, canPublish: false };
+  if (saturday) Object.assign(data.sessions[0], { sessionKey: 'SATURDAY_SEATS', serviceDay: 'SATURDAY', serviceTitle: 'Saturday seat arrangement' });
+  const defaults = { quotas: { TUESDAY_MIDWEEK: 8, THURSDAY_DIVINE: 8, SATURDAY_SEATS: 8, SUNDAY_SECOND: 15, SUNDAY_THIRD: 15 }, saturdayMonthlyMinimum: 2 };
+  let settings = structuredClone(defaults);
   const writes: any[] = [];
   await page.addInitScript(user => {
     localStorage.setItem('tfhc_token', 'local-ui-test');
@@ -22,10 +25,20 @@ async function fixture(page: Page, status: string, reject = false, failRefresh =
     const path = new URL(route.request().url()).pathname;
     let body: any = [];
     if (path === '/auth/me') body = user;
+    if (path === '/timetable/admin/settings') {
+      if (route.request().method() === 'PATCH') { settings = route.request().postDataJSON(); writes.push(settings); body = settings; }
+      else body = { config: settings, defaults };
+    }
+    if (path === '/timetable/admin/saturday-progress') body = { month: '2026-12', monthlyMinimum: settings.saturdayMonthlyMinimum,
+      totalMembers: 3, targetMet: 1, remainingAssignments: 3, saturdayDates: ['2026-12-05', '2026-12-12', '2026-12-19', '2026-12-26'],
+      members: members.map((m, index) => ({ id: m.id, name: `${m.firstName} ${m.lastName}`, memberCode: m.memberCode,
+        assignedCount: index, remaining: Math.max(0, settings.saturdayMonthlyMinimum - index), dates: index ? ['2026-12-05'] : [] })) };
+
     if (path === '/timetable/admin/current') {
       if (failRefresh && writes.length) return route.fulfill({ status: 403, json: { message: 'Refresh unavailable' } });
       body = data;
     }
+    if (path === '/timetable/admin/assignment-members') body = members.map(m => ({ id: m.id, name: `${m.firstName} ${m.lastName}`, memberCode: m.memberCode }));
     if (path === '/timetable/admin/eligibility') body = { activeMembers: members, eligibleMembers: members, summary: { totalEligibleActive: 3 }, breakdownByReason: {} };
     if (path === '/timetable/admin/adjust') {
       const payload = route.request().postDataJSON(); writes.push(payload);
@@ -103,4 +116,36 @@ test('a saved swap is not offered for retry when refresh fails', async ({ page }
   await expect(page.getByRole('dialog', { name: 'Swap Two Assigned Ushers' })).toHaveCount(0);
   await expect(page.getByText('Your change was saved, but the updated timetable could not be loaded. Refresh the page to see it.')).toBeVisible();
   expect(writes).toHaveLength(1);
+});
+
+test('staffing defaults, minimum validation, saving and Saturday progress', async ({ page }) => {
+  const writes = await fixture(page, 'PUBLISHED');
+  await page.getByRole('button', { name: /Staffing & Saturday/ }).click();
+  await expect(page.getByRole('heading', { name: 'Timetable settings' })).toBeVisible();
+  const tuesday = page.getByRole('spinbutton', { name: 'Tuesday service', exact: true });
+  await expect(tuesday).toHaveValue('8');
+  await expect(page.getByRole('spinbutton', { name: 'Thursday service', exact: true })).toHaveValue('8');
+  await expect(page.getByRole('spinbutton', { name: 'Saturday assignments per member per month' })).toHaveValue('2');
+  await tuesday.fill('7'); await page.getByRole('button', { name: 'Save settings' }).click();
+  expect(writes).toHaveLength(0);
+  await tuesday.fill('10'); await page.getByRole('button', { name: 'Save settings' }).click();
+  await expect(page.getByText('Settings saved. They apply when you next generate a timetable.')).toBeVisible();
+  expect(writes[0].quotas.TUESDAY_MIDWEEK).toBe(10);
+  await page.getByRole('button', { name: 'Restore defaults' }).click();
+  await expect(tuesday).toHaveValue('8');
+  expect(writes).toHaveLength(1);
+  await page.getByRole('searchbox', { name: 'Search Saturday members' }).fill('002');
+  await expect(page.getByRole('row').filter({ hasText: 'Bola Second' })).toBeVisible();
+  await expect(page.getByRole('row').filter({ hasText: 'Ada First' })).toHaveCount(0);
+});
+
+test('Saturday is an editable individual roster without Group A or Group B', async ({ page }) => {
+  await fixture(page, 'PUBLISHED', false, false, true);
+  await expect(page.getByText('Saturday Chair Arrangement: 1 members')).toBeVisible();
+  await expect(page.getByText(/Group A|Group B/)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Ada First', exact: true }).click();
+  const picker = page.getByRole('combobox', { name: 'Replacement member' });
+  await picker.fill('003'); await picker.press('Enter');
+  await page.getByRole('button', { name: 'Confirm Replacement' }).click();
+  await expect(page.getByRole('button', { name: 'Chidi Third', exact: true })).toBeVisible();
 });
