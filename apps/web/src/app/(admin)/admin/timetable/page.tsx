@@ -331,9 +331,12 @@ export default function AdminTimetablePage() {
   };
 
   // Load current timetable
+  const weekRef = React.useRef('');
   const loadCurrent = useCallback(async () => {
+    const week = weekRef.current;
     try {
-      const res = await fetchApi<CurrentTimetableResponse>('/timetable/admin/current');
+      const res = await fetchApi<CurrentTimetableResponse>('/timetable/admin/current' + (weekRef.current ? '?week=' + encodeURIComponent(weekRef.current) : ''));
+      if (week !== weekRef.current) return;
       setData(res);
       setError('');
     } catch (err) {
@@ -347,7 +350,7 @@ export default function AdminTimetablePage() {
 
   const refreshEditedTimetable = async () => {
     if (!data?.version) return;
-    const current = await fetchApi<CurrentTimetableResponse>('/timetable/admin/current');
+    const current = await fetchApi<CurrentTimetableResponse>('/timetable/admin/current' + (weekRef.current ? '?week=' + encodeURIComponent(weekRef.current) : ''));
     if (current.version?.id === data.version.id) { setData(current); return; }
     const ver = await fetchApi<any>('/timetable/admin/version/' + data.version.id);
     const sessions = (ver.sessions || []).map((session: any) => {
@@ -435,6 +438,11 @@ export default function AdminTimetablePage() {
 
   useEffect(() => {
     setLoading(true);
+    const linkedWeek = new URLSearchParams(window.location.search).get('week');
+    if (linkedWeek && /^\d{4}-\d{2}-\d{2}$/.test(linkedWeek)) {
+      weekRef.current = linkedWeek;
+      setSelectedPeriodOption(linkedWeek);
+    }
     Promise.all([
       loadCurrent(),
       loadEligibility(),
@@ -799,14 +807,13 @@ export default function AdminTimetablePage() {
   const handleSelectPeriod = async (periodVal: string) => {
     setSelectedPeriodOption(periodVal);
     setDetailedSession(null);
-    if (periodVal === 'CURRENT') {
+    if (periodVal === 'CURRENT' || periodVal === 'NEXT') {
+      weekRef.current = periodVal;
+      setTargetWeekOption(periodVal);
+      setData(null);
       setLoading(true);
       await loadCurrent();
       setLoading(false);
-      return;
-    }
-    if (periodVal === 'NEXT') {
-      setTargetWeekOption('NEXT');
       return;
     }
     // Load historical period / version
@@ -877,6 +884,7 @@ export default function AdminTimetablePage() {
               className="text-xs font-bold rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-2 text-slate-800 dark:text-white"
             >
               <option value="CURRENT">Current Week ({data?.period?.weekLabel || 'Active'})</option>
+              {/^\d{4}-\d{2}-\d{2}$/.test(selectedPeriodOption) && <option value={selectedPeriodOption}>Week of {selectedPeriodOption}</option>}
               <option value="NEXT">Upcoming (Next) Week</option>
               {history.length > 0 && (
                 <optgroup label="Historical Rosters">

@@ -38,21 +38,6 @@ export class WeeklyTimetableJob {
 
         this.logger.log('Successfully completed automated Saturday timetable generation');
 
-        // Notify designated reviewers
-        const reviewers = await this.reviewService.getReviewers();
-        for (const rev of reviewers) {
-          if (rev.user.member?.id) {
-            await this.prisma.memberNotification.create({
-              data: {
-                memberId: rev.user.member.id,
-                type: 'TIMETABLE_REVIEW_REQUIRED',
-                title: 'Timetable Ready for Review',
-                body: 'The weekly ushering timetable has been generated and is ready for your inspection and review.',
-                data: { periodId: (result as any)?.period?.id, versionId: (result as any)?.version?.id },
-              },
-            }).catch(() => undefined);
-          }
-        }
       } catch (err: any) {
         this.logger.error(`Automated Saturday timetable generation failed: ${err.message}`, err.stack);
       }

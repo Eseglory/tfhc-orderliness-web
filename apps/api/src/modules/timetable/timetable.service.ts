@@ -315,7 +315,7 @@ export class TimetableService {
    * Super Admin and Designated Reviewer timetable view:
    * Shows complete status, approvals, draft assignments, fairness stats, and unfulfilled slots.
    */
-  async getAdminCurrentTimetable(userId: string) {
+  async getAdminCurrentTimetable(userId: string, week?: string) {
     const { currentWeekMonday, nextWeekMonday } = this.getWatWeekStart();
 
     // Check if user is a designated reviewer or Platform Owner (engreseglory)
@@ -375,7 +375,9 @@ export class TimetableService {
     // Find the current period (or upcoming)
     let period = await this.prisma.timetablePeriod.findFirst({
       where: {
-        weekStart: { in: [currentWeekMonday, nextWeekMonday] },
+        weekStart: week === 'NEXT' ? nextWeekMonday : week === 'CURRENT' ? currentWeekMonday
+          : week && /^\d{4}-\d{2}-\d{2}$/.test(week) && Number.isFinite(Date.parse(week)) ? new Date(week)
+          : { in: [currentWeekMonday, nextWeekMonday] },
         periodType: 'REGULAR_WEEKLY',
       },
       orderBy: { weekStart: 'asc' },
@@ -572,24 +574,6 @@ export class TimetableService {
   ) {
     try {
       const activeReviewers = await this.review.getReviewers();
-      for (const reviewer of activeReviewers) {
-        if (reviewer.user?.member?.id) {
-          await this.prisma.memberNotification.create({
-            data: {
-              memberId: reviewer.user.member.id,
-              type: 'TIMETABLE_REVIEW_REQUIRED',
-              title: 'Weekly Ushering Timetable Ready for Review',
-              body: `The ushering timetable for the week of ${period.label} (Version ${version.versionNumber}) has been generated and requires your review and approval.`,
-              data: {
-                periodId: period.id,
-                versionId: version.id,
-                versionNumber: version.versionNumber,
-              },
-            },
-          });
-        }
-      }
-
       let effectiveActorUserId = actorUserId;
       if (!effectiveActorUserId) {
         const sysAdmin = await this.prisma.user.findFirst({ where: { role: 'ADMIN', isActive: true }, select: { id: true } });

@@ -33,13 +33,7 @@ export class TimetableNotificationService {
   ) {}
 
   /**
-   * Dispatches review notifications to the 4 designated reviewers:
-   * 1. Aanu Oyeniran (aanuoyeniran@gmail.com)
-   * 2. Daniel Oguamanam (danoguamanam@gmail.com)
-   * 3. Paseda Oluwafemi (folashadeogunlade86@gmail.com)
-   * 4. Platform Owner / Glory Eseosa (engreseglory@gmail.com)
-   *
-   * Dispatches:
+   * Dispatches to active designated reviewers:
    * - Email notification with direct link to /admin/timetable
    * - In-app MemberNotification
    * - Executive in-app chat announcement
@@ -49,18 +43,18 @@ export class TimetableNotificationService {
     inAppCount: number;
     recipients: string[];
   }> {
-    const platformOwnerEmail = (process.env.BOOTSTRAP_ADMIN_EMAIL || 'engreseglory@gmail.com').toLowerCase();
-    
-    // Combine 3 official reviewers + platform owner
-    const approverEmails = [
-      ...OFFICIAL_TIMETABLE_REVIEWERS.map((r) => r.email.toLowerCase()),
-      platformOwnerEmail,
-      'portal-admin@tfhc.org',
-    ];
-    const uniqueEmails = Array.from(new Set(approverEmails));
-
+    const reviewers = await this.prisma.timetableReviewer.findMany({
+      where: { active: true, user: { isActive: true } },
+      select: { user: { select: { email: true } } },
+    });
+    const uniqueEmails = Array.from(new Set(reviewers.map(r => r.user.email.toLowerCase())));
+    const version = await this.prisma.timetableVersion.findUnique({
+      where: { id: params.versionId }, select: { period: { select: { weekStart: true } } },
+    });
+    const week = version?.period.weekStart.toISOString().slice(0, 10);
+    const path = week ? '/admin/timetable?week=' + week : '/admin/timetable';
     const webBaseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://tfhc-orderliness-web.vercel.app';
-    const reviewUrl = `${webBaseUrl}/admin/timetable`;
+    const reviewUrl = `${webBaseUrl}${path}`;
 
     const subject = params.isResubmission
       ? `Action Required: Timetable Revised & Awaiting Re-approval (${params.weekLabel})`
@@ -70,7 +64,7 @@ export class TimetableNotificationService {
 
 The ushering timetable for "${params.weekLabel}" is ready for administrative review.
 ${params.reason ? `Update note: ${params.reason}\n` : ''}
-All 4 designated approvers (Aanu Oyeniran, Daniel Oguamanam, Paseda Oluwafemi, and the Platform Owner) must independently review and record their decision before this timetable can be published to members.
+Please review this version and record your decision.
 
 Review Link: ${reviewUrl}
 
@@ -89,7 +83,7 @@ The Father's House Church`;
         </p>
         ${params.reason ? `<p style="background: #fef2f2; border-left: 4px solid #ef4444; padding: 10px 14px; color: #991b1b; font-size: 13px;"><strong>Modification Reason:</strong> ${params.reason}</p>` : ''}
         <p style="color: #64748b; font-size: 14px;">
-          <strong>Publication Rule:</strong> The timetable will become visible to members only after all designated approvers have approved this version.
+          <strong>Publication Rule:</strong> The timetable will become visible to members only after the required approvals have been recorded.
         </p>
         <div style="margin: 24px 0;">
           <a href="${reviewUrl}" style="background-color: #dc2626; color: #ffffff; text-decoration: none; padding: 12px 24px; font-weight: bold; border-radius: 8px; display: inline-block;">
@@ -135,7 +129,7 @@ The Father's House Church`;
               body: `The ushering timetable for ${params.weekLabel} is awaiting your approval decision.`,
               data: {
                 versionId: params.versionId,
-                url: '/admin/timetable',
+                url: path,
               },
             },
           });

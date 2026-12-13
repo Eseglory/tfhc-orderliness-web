@@ -52,8 +52,8 @@ export class TimetableAdminController {
   ) {}
 
   @Get('admin/current')
-  async getAdminCurrent(@CurrentUser() user: AuthenticatedUser) {
-    return this.timetableService.getAdminCurrentTimetable(user.userId);
+  async getAdminCurrent(@CurrentUser() user: AuthenticatedUser, @Query('week') week?: string) {
+    return this.timetableService.getAdminCurrentTimetable(user.userId, week);
   }
 
   @Get('admin/history')

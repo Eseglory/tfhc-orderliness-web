@@ -915,6 +915,14 @@ export class TimetableGeneratorService {
 
     // 8. Persist TimetablePeriod, TimetableVersion, Sessions and Assignments atomically
     const result = await this.prisma.$transaction(async (tx) => {
+      if (params.generationType === 'SCHEDULED_AUTO' && tx.$executeRaw) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${weekMonday.toISOString()}))`;
+        const existing = await tx.timetablePeriod.findFirst({ where: {
+          weekStart: weekMonday, periodType: 'REGULAR_WEEKLY',
+          versions: { some: { status: { in: ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED'] } } },
+        } });
+        if (existing) throw new BadRequestException('A timetable already exists for this week.');
+      }
       let period = await tx.timetablePeriod.findFirst({
         where: { weekStart: weekMonday, periodType: 'REGULAR_WEEKLY' },
       });
