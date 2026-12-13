@@ -442,10 +442,15 @@ export class TimetableReviewService {
   async submitReview(params: {
     versionId: string;
     reviewerUserId: string;
-    decision: TimetableReviewDecision;
+    decision: TimetableReviewDecision | 'APPROVE' | 'REJECT';
     comments?: string;
     rejectionReason?: string;
   }) {
+    const decision = params.decision === 'APPROVE' ? TimetableReviewDecision.APPROVED
+      : params.decision === 'REJECT' ? TimetableReviewDecision.REJECTED : params.decision;
+    if (decision !== TimetableReviewDecision.APPROVED && decision !== TimetableReviewDecision.REJECTED) {
+      throw new BadRequestException('Choose approve or reject.');
+    }
     // 1. Verify version exists and is in reviewable state
     const version = await this.prisma.timetableVersion.findUnique({
       where: { id: params.versionId },
@@ -491,11 +496,11 @@ export class TimetableReviewService {
       throw new ConflictException('You have already submitted your review for this timetable version');
     }
 
-    if (params.decision === TimetableReviewDecision.REJECTED && !params.rejectionReason?.trim()) {
+    if (decision === TimetableReviewDecision.REJECTED && !params.rejectionReason?.trim()) {
       throw new BadRequestException('A reason is required when rejecting a timetable');
     }
 
-    if (params.decision === TimetableReviewDecision.APPROVED) {
+    if (decision === TimetableReviewDecision.APPROVED) {
       await this.assertWeeklyStaffing(params.versionId);
     }
 
@@ -507,7 +512,7 @@ export class TimetableReviewService {
         data: {
           versionId: params.versionId,
           reviewerUserId: params.reviewerUserId,
-          decision: params.decision,
+          decision: decision,
           comments: params.comments?.trim() || null,
           rejectionReason: params.rejectionReason?.trim() || null,
         },
@@ -515,18 +520,18 @@ export class TimetableReviewService {
 
       await this.audit.recordWithin(tx, {
         actorUserId: params.reviewerUserId,
-        action: params.decision === 'APPROVED' ? 'TIMETABLE_REVIEW_APPROVED' : 'TIMETABLE_REVIEW_REJECTED',
+        action: decision === 'APPROVED' ? 'TIMETABLE_REVIEW_APPROVED' : 'TIMETABLE_REVIEW_REJECTED',
         entity: 'TimetableVersion',
         entityId: params.versionId,
         reason: params.rejectionReason || params.comments || undefined,
         newData: {
           versionId: params.versionId,
-          decision: params.decision,
+          decision: decision,
           rejectionReason: params.rejectionReason,
         },
       });
 
-      if (params.decision === TimetableReviewDecision.REJECTED) {
+      if (decision === TimetableReviewDecision.REJECTED) {
         // Mark version and period REJECTED
         await tx.timetableVersion.update({
           where: { id: params.versionId },
