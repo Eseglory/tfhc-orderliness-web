@@ -641,6 +641,7 @@ export class TimetableReviewService {
     });
     if (!version) throw new NotFoundException('Timetable version not found');
 
+    if (version.status === TimetableVersionStatus.SUPERSEDED) throw new BadRequestException('This roster is closed');
     if (version.status === TimetableVersionStatus.REJECTED) {
       throw new BadRequestException('Cannot publish a rejected timetable');
     }
@@ -771,6 +772,7 @@ export class TimetableReviewService {
     actorUserId: string,
   ) {
     const version = await tx.timetableVersion.findUnique({ where: { id: versionId } });
+    if (version?.status === TimetableVersionStatus.SUPERSEDED) throw new BadRequestException('This roster is closed');
     if (version?.status === TimetableVersionStatus.PUBLISHED) return;
 
     const existingReviews = await tx.timetableReview.findMany({
