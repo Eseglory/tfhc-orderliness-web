@@ -1,4 +1,5 @@
 'use client';
+import { ExcuseDateField } from '../../../../components/ExcuseDateField';
 import { DraftControls } from '../../../../components/OfflineStorage';
 
 import React, { useEffect, useState, useMemo } from 'react';
@@ -35,6 +36,8 @@ export default function SubmitExcusePage() {
 
   // Form state
   const [meetingId, setMeetingId] = useState('');
+  const [serviceDate, setServiceDate] = useState('');
+  const [meetingsError, setMeetingsError] = useState('');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [category, setCategory] = useState('');
@@ -57,11 +60,12 @@ export default function SubmitExcusePage() {
 
   const loadMeetings = async () => {
     setLoadingMeetings(true);
+    setMeetingsError('');
     try {
       const data = await fetchApi<any[]>('/meetings');
       setMeetings(data || []);
     } catch (error: any) {
-      // ignore or set error
+      setMeetingsError(error.message || 'Could not load services. Retry or submit for a date.');
     } finally {
       setLoadingMeetings(false);
     }
@@ -84,12 +88,17 @@ export default function SubmitExcusePage() {
       };
 
       if (mode === 'single') {
-        if (!meetingId) {
-          setMessage({ text: 'Please select a meeting or service.', type: 'error' });
+        if (!meetingId && !serviceDate) {
+          setMessage({ text: 'Please select a date or a meeting/service.', type: 'error' });
           setSubmitting(false);
           return;
         }
-        payload.meetingId = meetingId;
+        if (meetingId) payload.meetingId = meetingId;
+        else {
+          payload.requestType = 'GENERAL_UNAVAILABILITY';
+          payload.startDate = new Date(serviceDate + 'T00:00:00.000+01:00').toISOString();
+          payload.endDate = new Date(serviceDate + 'T23:59:59.999+01:00').toISOString();
+        }
       } else {
         if (!startDate || !endDate) {
           setMessage({ text: 'Please select both a start date and end date.', type: 'error' });
@@ -101,8 +110,8 @@ export default function SubmitExcusePage() {
           setSubmitting(false);
           return;
         }
-        payload.startDate = new Date(startDate).toISOString();
-        payload.endDate = new Date(endDate).toISOString();
+        payload.startDate = new Date(startDate + 'T00:00:00.000+01:00').toISOString();
+        payload.endDate = new Date(endDate + 'T23:59:59.999+01:00').toISOString();
       }
 
       await fetchApi('/excuses', {
@@ -113,6 +122,7 @@ export default function SubmitExcusePage() {
       setMessage({ text: 'Absence request submitted successfully for leadership review.', type: 'success' });
       setDetails('');
       setMeetingId('');
+      setServiceDate('');
       setStartDate('');
       setEndDate('');
       setCategory('');
@@ -176,6 +186,7 @@ export default function SubmitExcusePage() {
         {/* Feedback Message */}
         {message && (
           <div
+            role="status"
             className={`p-3.5 rounded-xl text-xs font-medium flex items-center gap-2.5 ${
               message.type === 'success'
                 ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
@@ -205,7 +216,7 @@ export default function SubmitExcusePage() {
                 }`}
               >
                 <Calendar className="w-3.5 h-3.5" />
-                <span>Specific Service</span>
+                <span>Date or Service</span>
               </button>
               <button
                 type="button"
@@ -223,61 +234,42 @@ export default function SubmitExcusePage() {
           </div>
 
           <form className="space-y-4" onSubmit={handleSubmit}>
-            <DraftControls name="excuse" value={{ mode, meetingId, startDate, endDate, category, details }} restore={value => {
+            <DraftControls name="excuse" value={{ mode, meetingId, serviceDate, startDate, endDate, category, details }} restore={value => {
               setMode(value.mode === 'range' ? 'range' : 'single'); setMeetingId(String(value.meetingId || ''));
+              setServiceDate(String(value.serviceDate || ''));
               setStartDate(String(value.startDate || '')); setEndDate(String(value.endDate || ''));
               setCategory(String(value.category || '')); setDetails(String(value.details || ''));
             }} />
             {/* Mode 1: Meeting Selector */}
             {mode === 'single' ? (
               <div className="space-y-1.5">
+                <ExcuseDateField label="Absence date" required={false} value={serviceDate} onChange={value => { setServiceDate(value); setMeetingId(''); }} />
+                <p className="text-xs text-on-surface-variant">Select a date, then optionally choose a service. Without a service, your request covers the whole day.</p>
                 <label htmlFor="excuseMeeting" className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                  Select Meeting / Service *
+                  Select Meeting / Service
                 </label>
                 <select
                   id="excuseMeeting"
-                  required
+                  disabled={loadingMeetings}
+                  required={!serviceDate}
                   value={meetingId}
                   onChange={(e) => setMeetingId(e.target.value)}
                   className="w-full rounded-xl border border-outline-variant/30 bg-surface-container-lowest p-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary"
                 >
-                  <option value="">Choose an eligible service or event...</option>
-                  {meetings.map((m) => (
+                  <option value="">{loadingMeetings ? 'Loading services...' : 'Choose a service (optional with a date)...'}</option>
+                  {meetings.filter(m => m.status !== 'CANCELLED' && (!serviceDate || new Date(m.startTime).toLocaleDateString('en-CA', { timeZone: 'Africa/Lagos' }) === serviceDate)).map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.title} — {new Date(m.startTime).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} ({new Date(m.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})
+                      {m.title} — {new Date(m.startTime).toLocaleDateString(undefined, { timeZone: 'Africa/Lagos', weekday: 'short', month: 'short', day: 'numeric' })} ({new Date(m.startTime).toLocaleTimeString([], { timeZone: 'Africa/Lagos', hour: '2-digit', minute: '2-digit' })})
                     </option>
                   ))}
                 </select>
+                {meetingsError && <div role="alert" className="text-xs text-rose-700"><p>{meetingsError}</p><button type="button" className="underline font-bold" onClick={loadMeetings}>Retry loading services</button></div>}
               </div>
             ) : (
               /* Mode 2: Date Range Pickers */
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label htmlFor="startDate" className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                    From (Start Date) *
-                  </label>
-                  <input
-                    id="startDate"
-                    type="date"
-                    required
-                    value={startDate}
-                    onChange={(e) => setStartDate(e.target.value)}
-                    className="w-full rounded-xl border border-outline-variant/30 bg-surface-container-lowest p-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label htmlFor="endDate" className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                    To (End Date) *
-                  </label>
-                  <input
-                    id="endDate"
-                    type="date"
-                    required
-                    value={endDate}
-                    onChange={(e) => setEndDate(e.target.value)}
-                    className="w-full rounded-xl border border-outline-variant/30 bg-surface-container-lowest p-3 text-xs focus:outline-none focus:ring-2 focus:ring-primary"
-                  />
-                </div>
+                <ExcuseDateField label="From (Start Date)" value={startDate} onChange={setStartDate} />
+                <ExcuseDateField label="To (End Date)" value={endDate} onChange={setEndDate} />
               </div>
             )}
 
@@ -326,7 +318,7 @@ export default function SubmitExcusePage() {
 
             <button
               type="submit"
-              disabled={submitting || (mode === 'single' ? !meetingId : !startDate || !endDate) || !category || !details.trim()}
+              disabled={submitting || (mode === 'single' ? !meetingId && !serviceDate : !startDate || !endDate) || !category || !details.trim()}
               className="w-full py-3.5 rounded-xl bg-indigo-600 text-white font-bold text-xs flex items-center justify-center gap-2 hover:bg-indigo-700 transition-all shadow-sm active:scale-[0.99] disabled:opacity-50"
             >
               <Send className="w-4 h-4" />
@@ -392,7 +384,7 @@ export default function SubmitExcusePage() {
                     <div>
                       <div className="flex items-center gap-2">
                         <span className="text-xs font-black text-slate-900 dark:text-white">
-                          {req.meeting?.title || (req.startDate ? `Leave: ${new Date(req.startDate).toLocaleDateString()} – ${new Date(req.endDate).toLocaleDateString()}` : 'General Leave')}
+                          {req.meeting?.title || (req.startDate ? `Leave: ${new Date(req.startDate).toLocaleDateString(undefined, { timeZone: "Africa/Lagos" })} – ${new Date(req.endDate).toLocaleDateString(undefined, { timeZone: "Africa/Lagos" })}` : 'General Leave')}
                         </span>
                         <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                           {req.category}
