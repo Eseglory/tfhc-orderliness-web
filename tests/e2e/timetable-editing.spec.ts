@@ -1,7 +1,7 @@
 import { test, expect, Page } from '@playwright/test';
 
-async function fixture(page: Page, status: string, reject = false, failRefresh = false, saturday = false) {
-  const user = { userId: 'admin', email: 'editor@example.test', role: 'ADMIN', isSuperAdmin: true, permissions: ['*'], accessRoles: [], firstName: 'Editor' };
+async function fixture(page: Page, status: string, reject = false, failRefresh = false, saturday = false, manager = '') {
+  const user = { userId: manager || 'admin', email: 'editor@example.test', role: 'ADMIN', isSuperAdmin: !manager, permissions: manager ? ['attendance.read','attendance.manage','events.read','events.create','timetable.read','timetable.generate','timetable.publish','timetable.review','timetable.manage'] : ['*'], accessRoles: [], firstName: 'Editor' };
   const members = [
     { id: 'm1', firstName: 'Ada', lastName: 'First', memberCode: '001' },
     { id: 'm2', firstName: 'Bola', lastName: 'Second', memberCode: '002' },
@@ -149,3 +149,15 @@ test('Saturday is an editable individual roster without Group A or Group B', asy
   await page.getByRole('button', { name: 'Confirm Replacement' }).click();
   await expect(page.getByRole('button', { name: 'Chidi Third', exact: true })).toBeVisible();
 });
+
+for (const manager of ['Aanu', 'Daniel', 'Paseda', 'Comfort']) {
+  test(manager + ' can open review and management as a non-super-admin', async ({ page }) => {
+    await fixture(page, 'PENDING_REVIEW', false, false, false, manager);
+    await expect(page.getByRole('button', { name: 'Manage staffing', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Publish Roster', exact: true }).first()).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Swap Ushers', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Review and approve', exact: true }).click();
+    await expect(page.getByText('Approve Timetable', { exact: true })).toBeVisible();
+    await expect(page.getByText('Reject / Request Changes', { exact: true })).toBeVisible();
+  });
+}

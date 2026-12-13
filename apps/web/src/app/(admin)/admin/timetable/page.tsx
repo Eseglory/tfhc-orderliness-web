@@ -601,7 +601,7 @@ export default function AdminTimetablePage() {
       await fetchApi(`/timetable/admin/version/${data.version.id}/review`, {
         method: 'POST',
         body: JSON.stringify({
-          decision: reviewDecision,
+          decision: reviewDecision === 'APPROVE' ? 'APPROVED' : 'REJECTED',
           comments: reviewComments.trim() || undefined,
           rejectionReason: reviewDecision === 'REJECT' ? rejectionReason.trim() : undefined,
         }),
@@ -896,6 +896,19 @@ export default function AdminTimetablePage() {
               <CalendarPlus className="h-4 w-4" />
               <span>Special Events</span>
             </button>
+
+            {data?.isReviewer && data.version && !data.userReview && ['PENDING_REVIEW', 'DRAFT'].includes(data.version.status) && (
+              <button className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-bold text-white"
+                onClick={() => { setReviewDecision('APPROVE'); setShowReviewModal(true); }}>
+                Review and approve
+              </button>
+            )}
+            {can('timetable.manage') && (
+              <button className="rounded-xl border px-4 py-2 text-xs font-bold"
+                onClick={() => { setActiveTab('settings'); setDetailedSession(null); }}>
+                Manage staffing
+              </button>
+            )}
 
             {data?.sessions && data.sessions.length > 0 && (can('timetable.manage') || data.isReviewer || user?.isSuperAdmin) && (
               <button
@@ -1257,7 +1270,7 @@ export default function AdminTimetablePage() {
                             ? 'Fully Approved (Ready to Publish)'
                             : isRejected
                             ? 'Changes Requested (Rejected)'
-                            : 'Pending 3-Reviewer Approval'}
+                            : 'Pending Review'}
                         </span>
                         <span className="text-xs text-slate-400 font-semibold">
                           Version {data.version.versionNumber} ({data.version.generationType})
@@ -1369,16 +1382,14 @@ export default function AdminTimetablePage() {
                   </div>
 
                   {/* Review Action Banner for Reviewer */}
-                  {data.isReviewer && !isPublished && (
+                  {data.isReviewer && !data.userReview && !isPublished && !isRejected && !isApproved && (
                     <div className="p-4 rounded-2xl bg-gradient-to-r from-amber-500/15 via-orange-500/10 to-transparent border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <h4 className="text-xs font-black uppercase tracking-wider text-amber-800 dark:text-amber-300">
-                          {data.userReview ? 'Update Your Review Decision' : 'Reviewer Action Required'}
+                          Reviewer Action Required
                         </h4>
                         <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                          {data.userReview
-                            ? `You previously ${data.userReview.decision === 'APPROVE' ? 'approved' : 'rejected'} this timetable. You may change your decision.`
-                            : 'You are one of the 3 designated reviewers. Please inspect the schedule below and submit your approval or rejection.'}
+                          Check the assignments below, then approve or request changes.
                         </p>
                       </div>
 

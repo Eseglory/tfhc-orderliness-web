@@ -95,6 +95,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [nonce]);
 
+  // Refresh grants when an existing session returns to the foreground.
+  useEffect(() => {
+    const refreshAccess = () => {
+      if (document.visibilityState === 'visible' && getAuthToken()) setNonce(n => n + 1);
+    };
+    document.addEventListener('visibilitychange', refreshAccess);
+    return () => document.removeEventListener('visibilitychange', refreshAccess);
+  }, []);
+
   const can = useCallback(
     (...permissions: string[]) => {
       if (!user) return false;
