@@ -1095,7 +1095,7 @@ export class TimetableGeneratorService {
         status: 'ACTIVE',
         OR: [
           { subTeam: { name: { in: ['Executive', 'Disciplinary Committee', 'Disciplinary Commitee'] } } },
-          { roleInUnit: { in: ['Executive', 'Leader', 'Administrator'] } },
+          { roleInUnit: { in: ['Executive', 'Disciplinary Committee'] } },
         ],
       },
       select: {

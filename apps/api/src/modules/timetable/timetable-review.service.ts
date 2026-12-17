@@ -1195,6 +1195,13 @@ export class TimetableReviewService {
     if (!minister || minister.status !== 'ACTIVE') {
       throw new BadRequestException('Selected supervising minister does not exist or is not active');
     }
+    const ministerTeam = minister.subTeamId
+      ? await this.prisma.subTeam.findUnique({ where: { id: minister.subTeamId }, select: { name: true } })
+      : null;
+    const allowedTeams = ['Executive', 'Disciplinary Committee', 'Disciplinary Commitee'];
+    if (!allowedTeams.includes(ministerTeam?.name || '') && !['Executive', 'Disciplinary Committee'].includes(minister.roleInUnit || '')) {
+      throw new BadRequestException('Supervising minister must be from the Executive or the Disciplinary Committee');
+    }
 
     const versionId = session.versionId;
     const periodId = session.version.periodId;
