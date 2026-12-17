@@ -12,7 +12,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
-import { planSaturdayRoster, saturdaysInMonth } from './saturday-rotation';
+import { normalizeGender, planSaturdayRoster, saturdaysInMonth } from './saturday-rotation';
 
 export interface ServiceDefinition {
   sessionKey: string;
@@ -656,7 +656,10 @@ export class TimetableGeneratorService {
     const saturdayDate = new Date(weekMonday);
     saturdayDate.setUTCDate(saturdayDate.getUTCDate() + 5);
     const saturdayMonth = await this.getSaturdayMonthData(saturdayDate, saturdayDate);
+    const genderRows = await this.prisma.member.findMany({ where: { id: { in: sundayPool.map(m => m.memberId) } }, select: { id: true, gender: true } });
+    const saturdayGenders = new Map(genderRows.map(r => [r.id, normalizeGender(r.gender)]));
     const saturdayPlan = planSaturdayRoster({
+      genders: saturdayGenders,
       memberIds: shuffleWithRng(sundayPool, rng).sort((a, b) => (pastCounts.get(a.memberId) || 0) - (pastCounts.get(b.memberId) || 0)).map(m => m.memberId),
       counts: saturdayMonth.counts,
       remainingSaturdays: saturdayMonth.dates.filter(date => date >= saturdayDate && !saturdayMonth.scheduledDates.has(date.toISOString().slice(0, 10))).length,
@@ -873,6 +876,9 @@ export class TimetableGeneratorService {
           ]
         : [];
 
+    if (saturdayPlan.genderShortfall) workloadWarnings.push(
+      `Saturday seat arrangement needs ${saturdayPlan.required / 2} men and ${saturdayPlan.required / 2} women, but the roster is short by ${saturdayPlan.genderShortfall.male} man/men and ${saturdayPlan.genderShortfall.female} woman/women. Members with no gender recorded were used to fill the gap; update member gender and review.`,
+    );
     if (saturdayPlan.unreachable.length) workloadWarnings.push(
       `${saturdayPlan.unreachable.length} member(s) cannot reach ${config.saturdayMonthlyMinimum} Saturday assignments in the remaining dates this month. They are prioritized now; review the monthly Saturday progress.`,
     );

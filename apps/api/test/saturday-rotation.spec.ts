@@ -24,4 +24,26 @@ describe('Saturday rotation calendar and monthly guarantees', () => {
     expect(plan.members).toEqual(['missing', 'almost']);
     expect(plan.unreachable).toEqual(['missing']);
   });
+  it('picks 4 men and 4 women, fewest-served first, and rotates both sides', () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `m${i}`);
+    const genders = new Map(ids.map((id, i) => [id, i % 2 ? 'MALE' : 'FEMALE'] as [string, 'MALE' | 'FEMALE']));
+    const counts = new Map<string, number>();
+    for (let i = 0; i < 5; i++) {
+      const plan = planSaturdayRoster({ memberIds: ids, counts, remainingSaturdays: 5 - i, monthlyMinimum: 2, minimumStaffing: 8, genders });
+      expect(plan.members).toHaveLength(8);
+      expect(plan.members.filter(id => genders.get(id) === 'MALE')).toHaveLength(4);
+      expect(plan.members.filter(id => genders.get(id) === 'FEMALE')).toHaveLength(4);
+      expect(plan.genderShortfall).toBeNull();
+      for (const id of plan.members) { expect(counts.get(id) || 0).toBe(0); counts.set(id, 1); }
+    }
+  });
+  it('fills a short gender from members with no gender recorded and reports it', () => {
+    const ids = Array.from({ length: 14 }, (_, i) => `m${i}`);
+    const genders = new Map<string, 'MALE' | 'FEMALE' | null>(ids.map((id, i) => [id, i < 2 ? 'MALE' : i < 8 ? 'FEMALE' : null]));
+    const plan = planSaturdayRoster({ memberIds: ids, counts: new Map(), remainingSaturdays: 4, monthlyMinimum: 2, minimumStaffing: 8, genders });
+    expect(plan.members).toHaveLength(8);
+    expect(plan.members.filter(id => genders.get(id) === 'MALE')).toHaveLength(2);
+    expect(plan.members.filter(id => genders.get(id) === 'FEMALE')).toHaveLength(4);
+    expect(plan.genderShortfall).toEqual({ male: 2, female: 0 });
+  });
 });
