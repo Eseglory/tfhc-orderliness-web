@@ -533,6 +533,16 @@ export class TimetableGeneratorService {
       }
     }
 
+    // Members permanently kept off every timetable (e.g. very senior executives). Stored as a JSON list of member ids.
+    const excludedSetting = await this.prisma.systemSetting.findUnique({ where: { key: 'timetable_excluded_members' } });
+    let excludedIds = new Set<string>();
+    try { excludedIds = new Set<string>(JSON.parse(excludedSetting?.value || '[]')); } catch { /* ignore malformed value */ }
+    if (excludedIds.size) {
+      for (const pool of [eligibleMembers, sundayPool]) {
+        for (let i = pool.length - 1; i >= 0; i--) if (excludedIds.has(pool[i].memberId)) pool.splice(i, 1);
+      }
+    }
+
     // 2. Pre-flight staffing validation (fail BEFORE creating or modifying any DB records)
     if (eligibleMembers.length < MIN_WEEKLY_SERVICE_MEMBERS) {
       throw new BadRequestException(
@@ -681,7 +691,7 @@ export class TimetableGeneratorService {
 
     // 4. Select supervising ministers from Executive / Disciplinary pool
     const rawMinisterCandidates = await this.getSupervisingMinisterCandidates();
-    const ministerCandidates = rawMinisterCandidates.filter((c: any) => !c.status || c.status === 'ACTIVE');
+    const ministerCandidates = rawMinisterCandidates.filter((c: any) => (!c.status || c.status === 'ACTIVE') && !excludedIds.has(c.id));
     const assignedMinisters = new Map<string, string>();
     if (ministerCandidates.length > 0) {
       const shuffledMinisters = shuffleWithRng(ministerCandidates, rng);
