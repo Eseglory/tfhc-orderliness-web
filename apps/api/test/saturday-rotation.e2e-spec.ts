@@ -48,7 +48,7 @@ describe('Saturday settings and monthly rotation on isolated Docker PostgreSQL',
     expect((await generator.getConfig()).saturdayMonthlyMinimum).toBe(2);
     expect(await db.auditLog.count({ where: { actorUserId: admin.id, action: 'TIMETABLE_SETTINGS_UPDATED' } })).toBe(1);
   });
-  it('meets twice-monthly Saturday scheduling, excludes superseded versions, and tracks manual replacements', async () => {
+  it('keeps 8 per Saturday while rotating everyone, excludes superseded versions, and tracks manual replacements', async () => {
     for (const day of ['2026-07-27', '2026-08-03', '2026-08-10', '2026-08-17', '2026-08-24']) {
       const result = await generator.generateTimetable({ weekStart: new Date(`${day}T00:00:00Z`), generationType: 'MANUAL_INITIAL', actorUserId: admin.id, customSeed: day });
       periods.push(result.period.id);
@@ -56,8 +56,9 @@ describe('Saturday settings and monthly rotation on isolated Docker PostgreSQL',
     }
     let progress = await generator.getSaturdayProgress('2026-08');
     expect(progress.totalMembers).toBe(38);
-    expect(progress.targetMet).toBe(38);
-    expect(progress.members.every(m => m.assignedCount >= 2)).toBe(true);
+    // Fixed 8 per Saturday, rotating: 5 Saturdays x 8 = 40 slots over 38 members.
+    expect(progress.members.reduce((sum, m) => sum + m.assignedCount, 0)).toBeLessThanOrEqual(40);
+    expect(progress.members.every(m => m.assignedCount >= 1)).toBe(true);
     const counts = new Map(progress.members.map(m => [m.id, m.assignedCount]));
     await generator.generateTimetable({ weekStart: new Date('2026-08-03T00:00:00Z'), generationType: 'MANUAL_REGENERATE', actorUserId: admin.id, customSeed: 'regenerate' });
     progress = await generator.getSaturdayProgress('2026-08');

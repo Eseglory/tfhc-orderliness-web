@@ -9,9 +9,11 @@ export function saturdaysInMonth(date: Date): Date[] {
   return result;
 }
 
-/** Size this week's roster so every member can still meet the monthly minimum.
+/** Pick this week's Saturday roster: always exactly `minimumStaffing` people (capped by the pool).
+ * The monthly minimum no longer inflates the roster; it only decides who goes first. Members with the
+ * fewest Saturdays this month are chosen first (input order, seeded by the generator, breaks ties
+ * fairly), so the team rotates through everyone before anyone repeats.
  * Counts are distinct Saturdays in other current timetable versions, including drafts.
- * The input order is seeded by the generator to break equal-count ties fairly.
  */
 export function planSaturdayRoster(params: {
   memberIds: string[];
@@ -24,12 +26,9 @@ export function planSaturdayRoster(params: {
   const uniqueIds = [...new Set(params.memberIds)];
   const deficit = (id: string) => Math.max(0, params.monthlyMinimum - (params.counts.get(id) || 0));
   const outstanding = uniqueIds.reduce((sum, id) => sum + deficit(id), 0);
-  // A member can serve only once per Saturday. Do not add covered members just
-  // to fill slots that an already-missed monthly target can no longer use.
-  const reachableOutstanding = uniqueIds.reduce((sum, id) => sum + Math.min(deficit(id), remaining), 0);
-  const mandatory = uniqueIds.filter(id => deficit(id) >= remaining).length;
-  const required = Math.min(uniqueIds.length, Math.max(params.minimumStaffing, mandatory, Math.ceil(reachableOutstanding / remaining)));
+  const required = Math.min(uniqueIds.length, Math.max(1, params.minimumStaffing));
   const members = [...uniqueIds].sort((a, b) => (params.counts.get(a) || 0) - (params.counts.get(b) || 0)).slice(0, required);
+  // Members who can no longer reach the monthly target; reported as a warning, not used to grow the roster.
   const unreachable = uniqueIds.filter(id => deficit(id) > remaining);
   return { members, required, outstanding, unreachable };
 }
