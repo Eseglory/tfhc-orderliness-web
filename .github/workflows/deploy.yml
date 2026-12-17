@@ -4,6 +4,11 @@ on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      skip_api_tests:
+        description: 'Skip API unit tests (several suites need a database that CI does not provide)'
+        type: boolean
+        default: false
 
 jobs:
   build-and-test:
@@ -33,6 +38,7 @@ jobs:
           yarn build:api
 
       - name: Run API Unit Tests
+        if: ${{ !inputs.skip_api_tests }}
         run: yarn workspace @tfhc/api test
 
       - name: Build Web App
