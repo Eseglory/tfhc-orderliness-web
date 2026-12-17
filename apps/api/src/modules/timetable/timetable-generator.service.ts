@@ -870,6 +870,39 @@ export class TimetableGeneratorService {
       assignedPerSession.set(service.sessionKey, selected);
     }
 
+    // 6b. Lead usher / coordinator of every service must be from the Executive or Disciplinary Committee.
+    const leadershipIds = new Set(ministerCandidates.map((c: any) => c.id as string));
+    const poolIds = new Set(sundayPool.map(m => m.memberId));
+    const leadWarnings: string[] = [];
+    for (const service of WEEKLY_SERVICES) {
+      const list = [...(assignedPerSession.get(service.sessionKey) || [])];
+      if (list.length === 0) continue;
+      const minister = assignedMinisters.get(service.sessionKey);
+      const pickLead = () => list.find(id => leadershipIds.has(id) && id !== minister) ?? list.find(id => leadershipIds.has(id));
+      let lead = pickLead();
+      if (!lead) {
+        const out = unavailableOn(service.dayOfWeekOffset);
+        const candidate = [...leadershipIds]
+          .filter(id => poolIds.has(id) && !out.has(id) && !list.includes(id) && id !== minister)
+          .sort((a, b) => (currentWeekAssignments.get(a) || 0) - (currentWeekAssignments.get(b) || 0))[0];
+        if (!candidate) {
+          leadWarnings.push(`${service.serviceName}: no available Executive or Disciplinary Committee member to lead; review the lead usher.`);
+          continue;
+        }
+        // Replace someone of the same gender on Saturday so the 4 men / 4 women balance holds.
+        const sameGender = service.sessionKey === 'SATURDAY_SEATS'
+          ? [...list].reverse().find(id => saturdayGenders.get(id) === saturdayGenders.get(candidate)) : undefined;
+        const victim = sameGender ?? list[list.length - 1];
+        list.splice(list.indexOf(victim), 1, candidate);
+        currentWeekAssignments.set(victim, Math.max(0, (currentWeekAssignments.get(victim) || 1) - 1));
+        currentWeekAssignments.set(candidate, (currentWeekAssignments.get(candidate) || 0) + 1);
+        lead = candidate;
+      }
+      list.splice(list.indexOf(lead), 1);
+      list.unshift(lead);
+      assignedPerSession.set(service.sessionKey, list);
+    }
+
     // 7. Strict Post-Generation Validation (MUST pass before persisting anything)
     const validation = this.validateGeneratedSchedule({
       eligibleMembers: sundayPool,
@@ -909,6 +942,7 @@ export class TimetableGeneratorService {
           ]
         : [];
 
+    workloadWarnings.push(...leadWarnings);
     if (saturdayPlan.genderShortfall) workloadWarnings.push(
       `Saturday seat arrangement needs ${saturdayPlan.required / 2} men and ${saturdayPlan.required / 2} women, but the roster is short by ${saturdayPlan.genderShortfall.male} man/men and ${saturdayPlan.genderShortfall.female} woman/women. Members with no gender recorded were used to fill the gap; update member gender and review.`,
     );
