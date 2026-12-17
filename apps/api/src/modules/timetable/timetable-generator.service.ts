@@ -572,6 +572,39 @@ export class TimetableGeneratorService {
         params.weekStart.getUTCDate(),
       ),
     );
+    // Members with an APPROVED excuse/permission covering a service day are not scheduled for that day.
+    const excuseWindowEnd = new Date(weekMonday);
+    excuseWindowEnd.setUTCDate(excuseWindowEnd.getUTCDate() + 7);
+    const approvedExcuses = await this.prisma.absenceExcuse.findMany({
+      where: {
+        status: 'APPROVED',
+        OR: [
+          { startDate: { lt: excuseWindowEnd }, endDate: { gte: weekMonday } },
+          { meeting: { startTime: { gte: weekMonday, lt: excuseWindowEnd } } },
+        ],
+      },
+      select: { memberId: true, startDate: true, endDate: true, meeting: { select: { startTime: true } } },
+    });
+    const unavailableOn = (dayOffset: number): Set<string> => {
+      const dayStart = new Date(weekMonday);
+      dayStart.setUTCDate(dayStart.getUTCDate() + dayOffset);
+      const dayEnd = new Date(dayStart);
+      dayEnd.setUTCDate(dayEnd.getUTCDate() + 1);
+      const ids = new Set<string>();
+      for (const e of approvedExcuses) {
+        const inRange = e.startDate && e.endDate && e.startDate < dayEnd && e.endDate >= dayStart;
+        const meetingDay = e.meeting?.startTime && e.meeting.startTime >= dayStart && e.meeting.startTime < dayEnd;
+        if (inRange || meetingDay) ids.add(e.memberId);
+      }
+      return ids;
+    };
+    const availableOn = <T extends { memberId: string }>(pool: T[], dayOffset: number): T[] => {
+      const out = unavailableOn(dayOffset);
+      return out.size ? pool.filter(m => !out.has(m.memberId)) : pool;
+    };
+    const sundayAvail = availableOn(sundayPool, 6);
+    const saturdayAvail = availableOn(sundayPool, 5);
+
     const weekSunday = new Date(weekMonday);
     weekSunday.setUTCDate(weekSunday.getUTCDate() + 6);
     const label = `Week of ${weekMonday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} – ${weekSunday.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`;
@@ -656,11 +689,11 @@ export class TimetableGeneratorService {
     const saturdayDate = new Date(weekMonday);
     saturdayDate.setUTCDate(saturdayDate.getUTCDate() + 5);
     const saturdayMonth = await this.getSaturdayMonthData(saturdayDate, saturdayDate);
-    const genderRows = await this.prisma.member.findMany({ where: { id: { in: sundayPool.map(m => m.memberId) } }, select: { id: true, gender: true } });
+    const genderRows = await this.prisma.member.findMany({ where: { id: { in: saturdayAvail.map(m => m.memberId) } }, select: { id: true, gender: true } });
     const saturdayGenders = new Map(genderRows.map(r => [r.id, normalizeGender(r.gender)]));
     const saturdayPlan = planSaturdayRoster({
       genders: saturdayGenders,
-      memberIds: shuffleWithRng(sundayPool, rng).sort((a, b) => (pastCounts.get(a.memberId) || 0) - (pastCounts.get(b.memberId) || 0)).map(m => m.memberId),
+      memberIds: shuffleWithRng(saturdayAvail, rng).sort((a, b) => (pastCounts.get(a.memberId) || 0) - (pastCounts.get(b.memberId) || 0)).map(m => m.memberId),
       counts: saturdayMonth.counts,
       remainingSaturdays: saturdayMonth.dates.filter(date => date >= saturdayDate && !saturdayMonth.scheduledDates.has(date.toISOString().slice(0, 10))).length,
       monthlyMinimum: config.saturdayMonthlyMinimum,
@@ -678,7 +711,7 @@ export class TimetableGeneratorService {
 
     let targetSun2 = reqSun2;
     let targetSun3 = reqSun3;
-    const totalEligible = sundayPool.length;
+    const totalEligible = sundayAvail.length;
     if (totalEligible > targetSun2 + targetSun3) {
       const extra = totalEligible - (targetSun2 + targetSun3);
       for (let i = 0; i < extra; i++) {
@@ -703,7 +736,7 @@ export class TimetableGeneratorService {
         : Math.min(targetSun2, Math.ceil((totalEligible * targetSun2) / (targetSun2 + targetSun3)));
     const cap1Sun3 = totalEligible - cap1Sun2;
 
-    const shuffledForSunday = shuffleWithRng(sundayPool, rng).map((m) => {
+    const shuffledForSunday = shuffleWithRng(sundayAvail, rng).map((m) => {
       const p2 = pastSun2Counts.get(m.memberId) || 0;
       const p3 = pastSun3Counts.get(m.memberId) || 0;
       let affinity: number;
@@ -749,7 +782,7 @@ export class TimetableGeneratorService {
         sessionKey: 'SUNDAY_SECOND',
         targetCount: targetSun2,
         alreadyAssigned: sun2Members,
-        eligibleMembers: sundayPool,
+        eligibleMembers: sundayAvail,
         currentWeekAssignments,
         pastCounts,
         monthlyCounts,
@@ -766,7 +799,7 @@ export class TimetableGeneratorService {
         sessionKey: 'SUNDAY_THIRD',
         targetCount: targetSun3,
         alreadyAssigned: sun3Members,
-        eligibleMembers: sundayPool,
+        eligibleMembers: sundayAvail,
         currentWeekAssignments,
         pastCounts,
         monthlyCounts,
@@ -811,7 +844,7 @@ export class TimetableGeneratorService {
         sessionKey: service.sessionKey,
         targetCount: required,
         alreadyAssigned: [],
-        eligibleMembers,
+        eligibleMembers: availableOn(eligibleMembers, service.dayOfWeekOffset),
         currentWeekAssignments,
         pastCounts,
         monthlyCounts,
