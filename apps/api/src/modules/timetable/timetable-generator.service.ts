@@ -637,8 +637,14 @@ export class TimetableGeneratorService {
     const pastSun2Counts = new Map<string, number>();
     const pastSun3Counts = new Map<string, number>();
     const lastAssignedDate = new Map<string, Date>();
+    // Most recent Sunday service of each member: used to ALWAYS alternate Second <-> Third every Sunday.
+    const lastSunday = new Map<string, { date: Date; key: string }>();
 
     for (const pa of pastAssignments) {
+      if (pa.session.sessionKey === 'SUNDAY_SECOND' || pa.session.sessionKey === 'SUNDAY_THIRD') {
+        const prev = lastSunday.get(pa.memberId);
+        if (!prev || pa.session.serviceDate > prev.date) lastSunday.set(pa.memberId, { date: pa.session.serviceDate, key: pa.session.sessionKey });
+      }
       pastCounts.set(pa.memberId, (pastCounts.get(pa.memberId) || 0) + 1);
       if (pa.session.sessionKey === 'SUNDAY_SECOND') {
         pastSun2Counts.set(pa.memberId, (pastSun2Counts.get(pa.memberId) || 0) + 1);
@@ -745,7 +751,9 @@ export class TimetableGeneratorService {
       } else if (m.memberId === sun3MinisterId && m.memberId !== sun2MinisterId) {
         affinity = 1000; // Supervising 3rd -> prefer ushering 2nd
       } else {
-        affinity = (p3 - p2) + (rng() - 0.5) * 0.5;
+        const last = lastSunday.get(m.memberId)?.key;
+        // Strict alternation: served Second last Sunday -> Third now, and vice versa.
+        affinity = last === 'SUNDAY_SECOND' ? -500 : last === 'SUNDAY_THIRD' ? 500 : (p3 - p2) + (rng() - 0.5) * 0.5;
       }
       return { member: m, affinity };
     });
