@@ -213,6 +213,8 @@ export class TimetableService {
       });
     };
 
+    // Photos are base64 data URIs: send each one once (not per assignment) to keep the payload small.
+    const photos: Record<string, string> = {};
     const formattedSessions = version.sessions.map((session) => {
       const myAssignmentRecord = session.assignments.find((a) => a.memberId === memberId);
       const isAssigned = Boolean(myAssignmentRecord);
@@ -238,6 +240,7 @@ export class TimetableService {
 
       const formattedAssignments = session.assignments.map((a) => {
         const fullName = `${a.member.firstName} ${a.member.lastName}`.trim();
+        if (a.member.profilePhotoUrl) photos[a.member.id] = a.member.profilePhotoUrl;
         return {
           id: a.id,
           assignmentId: a.id,
@@ -248,7 +251,6 @@ export class TimetableService {
           role: a.position || a.role || a.member.roleInUnit || 'General Usher',
           roleTitle: a.position || a.role || a.member.roleInUnit || 'General Usher',
           position: a.position || 'General Usher',
-          profilePhotoUrl: a.member.profilePhotoUrl,
           isMe: a.member.id === memberId,
         };
       });
@@ -259,7 +261,6 @@ export class TimetableService {
         name: `${leadAssignment.member.firstName} ${leadAssignment.member.lastName}`.trim(),
         role: leadAssignment.role,
         position: leadAssignment.position || 'Lead Usher',
-        profilePhotoUrl: leadAssignment.member.profilePhotoUrl,
       } : null;
       const isSaturday = session.serviceDay === 'SATURDAY' || session.sessionKey === 'SATURDAY_SEATS';
 
@@ -286,14 +287,12 @@ export class TimetableService {
               id: session.supervisingMinister.id,
               name: `${session.supervisingMinister.firstName} ${session.supervisingMinister.lastName}`.trim(),
               preferredName: session.supervisingMinister.preferredName,
-              profilePhotoUrl: session.supervisingMinister.profilePhotoUrl,
               roleInUnit: session.supervisingMinister.roleInUnit,
             }
           : null,
         leadUsher,
         chairArrangement: isSaturday ? chairArrangement : null,
         assignments: formattedAssignments,
-        ushers: formattedAssignments,
       };
     });
 
@@ -314,6 +313,7 @@ export class TimetableService {
         publishedAt: version.publishedAt?.toISOString() || null,
       },
       sessions: formattedSessions,
+      photos,
       myAssignments,
       // Backward-compatible flat fields
       periodId: period.id,

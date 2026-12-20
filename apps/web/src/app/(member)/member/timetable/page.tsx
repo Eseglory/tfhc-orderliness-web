@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { fetchApi } from '../../../../lib/api';
+import { fetchApi, getCachedUser } from '../../../../lib/api';
 import { useAuth } from '../../../../lib/auth';
 import { PageLoader } from '../../../../components/ui';
 
@@ -56,6 +56,7 @@ interface TimetableSession {
 }
 
 interface MemberTimetableResponse {
+  photos?: Record<string, string>;
   published?: boolean;
   period: {
     id: string;
@@ -96,11 +97,20 @@ export default function MemberTimetablePage() {
   const [selectedSessionModal, setSelectedSessionModal] = useState<TimetableSession | null>(null);
 
   useEffect(() => {
-    setLoading(true);
+    // Show the last roster instantly on repeat visits, then refresh it in the background.
+    const cu = getCachedUser();
+    const cacheKey = cu?.memberId || cu?.id ? 'tfhc:member-timetable:' + (cu.memberId || cu.id) : '';
+    let showedCached = false;
+    try {
+      const cached = cacheKey ? localStorage.getItem(cacheKey) : null;
+      if (cached) { setData(JSON.parse(cached)); setLoading(false); showedCached = true; }
+    } catch { /* ignore corrupt cache */ }
+    if (!showedCached) setLoading(true);
     fetchApi<MemberTimetableResponse>('/me/timetable/current')
       .then((res) => {
         setData(res);
         setError('');
+        try { if (cacheKey) localStorage.setItem(cacheKey, JSON.stringify(res)); } catch { /* quota */ }
       })
       .catch((err) => {
         setError(err instanceof Error ? err.message : 'Could not load timetable');
@@ -108,6 +118,8 @@ export default function MemberTimetablePage() {
       .finally(() => setLoading(false));
   }, []);
 
+  const photoOf = (u: { profilePhotoUrl?: string | null; memberId?: string; id?: string }) =>
+    u.profilePhotoUrl || (data?.photos && (data.photos[u.memberId || ''] || data.photos[u.id || ''])) || undefined;
   const isPublished = data?.version?.status === 'PUBLISHED' || Boolean(data?.published);
   const myAssignments = data?.myAssignments || [];
 
@@ -587,8 +599,8 @@ export default function MemberTimetablePage() {
                               }`}
                             >
                               <div className="w-8 h-8 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 flex items-center justify-center text-xs font-bold">
-                                {u.profilePhotoUrl ? (
-                                  <img src={u.profilePhotoUrl} alt={uFullName} className="w-full h-full object-cover" />
+                                {photoOf(u) ? (
+                                  <img src={photoOf(u)} alt={uFullName} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                                 ) : (
                                   <span>{uFullName.charAt(0) || 'U'}</span>
                                 )}
@@ -747,8 +759,8 @@ export default function MemberTimetablePage() {
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <div className="w-8 h-8 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 flex items-center justify-center text-xs font-bold">
-                            {u.profilePhotoUrl ? (
-                              <img src={u.profilePhotoUrl} alt={uFullName} className="w-full h-full object-cover" />
+                            {photoOf(u) ? (
+                              <img src={photoOf(u)} alt={uFullName} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                             ) : (
                               <span>{uFullName.charAt(0) || 'U'}</span>
                             )}
