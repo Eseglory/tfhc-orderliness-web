@@ -1,11 +1,13 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { TimetableService } from '../modules/timetable/timetable.service';
 import { TimetableReviewService } from '../modules/timetable/timetable-review.service';
 import { PrismaService } from '../prisma/prisma.service';
 
+const RETRY_MS = 10 * 60 * 1000;
+
 @Injectable()
-export class WeeklyTimetableJob {
+export class WeeklyTimetableJob implements OnApplicationBootstrap {
   private readonly logger = new Logger(WeeklyTimetableJob.name);
 
   constructor(
@@ -29,23 +31,51 @@ export class WeeklyTimetableJob {
 
     if (['Sun', 'Mon'].includes(value('weekday') || '') && Number(value('hour')) >= 8 && Number(value('minute')) % 15 === 0) {
       const { currentWeekMonday, nextWeekMonday } = this.timetableService.getWatWeekStart(now);
-      await this.remindPending(value('weekday') === 'Sun' ? nextWeekMonday : currentWeekMonday, value('weekday')!);
+      // A reminder failure must never prevent the timetable from being generated below.
+      try {
+        await this.remindPending(value('weekday') === 'Sun' ? nextWeekMonday : currentWeekMonday, value('weekday')!);
+      } catch (err: any) {
+        this.logger.error(`Review reminder failed: ${err.message}`, err.stack);
+      }
     }
 
-    // Trigger automated generation every Saturday at 18:00 WAT (6:00 PM)
-    if (value('weekday') === 'Sat' && value('hour') === '18' && value('minute') === '00') {
-      try {
-        const result = await this.timetableService.runScheduledSaturdayGeneration();
-        if ((result as any)?.skipped) {
-          this.logger.log(`Scheduled Saturday generation skipped: ${(result as any).reason}`);
-          return;
-        }
+    // Generation is a level-triggered catch-up, not an exact-minute trigger: from Saturday 12:00 WAT (leaving a full day of retries before the Sunday 12:00 deadline)
+    // onward the upcoming week must exist, and early in the week the current one must. A restart,
+    // sleeping host or failed run is therefore retried instead of silently skipping the week.
+    const weekday = value('weekday');
+    const hour = Number(value('hour'));
+    const target: 'NEXT' | 'CURRENT' | null =
+      (weekday === 'Sat' && hour >= 12) || weekday === 'Sun' ? 'NEXT'
+        : weekday === 'Mon' || weekday === 'Tue' ? 'CURRENT'
+        : null;
+    if (target) await this.ensureGenerated(target, now);
+  }
 
-        this.logger.log('Successfully completed automated Saturday timetable generation');
+  onApplicationBootstrap() {
+    if (process.env.DISABLE_SCHEDULED_JOBS === 'true') return;
+    void this.reviewService.applyAnyOneApprovalPolicyOnce().catch((e) => this.logger.error(`Approval policy update failed: ${e?.message}`));
+    setTimeout(() => void this.process().catch((e) => this.logger.error(e?.message, e?.stack)), 30_000).unref?.();
+  }
 
-      } catch (err: any) {
-        this.logger.error(`Automated Saturday timetable generation failed: ${err.message}`, err.stack);
-      }
+  private running = false;
+  private lastAttempt = 0;
+  private doneWeek: string | null = null;
+
+  private async ensureGenerated(target: 'NEXT' | 'CURRENT', now: Date) {
+    const { currentWeekMonday, nextWeekMonday } = this.timetableService.getWatWeekStart(now);
+    const weekKey = (target === 'NEXT' ? nextWeekMonday : currentWeekMonday).toISOString();
+    if (this.running || this.doneWeek === weekKey || now.getTime() - this.lastAttempt < RETRY_MS) return;
+    this.running = true;
+    this.lastAttempt = now.getTime();
+    try {
+      const result = await this.timetableService.runScheduledSaturdayGeneration(target);
+      this.doneWeek = weekKey;
+      if ((result as any)?.skipped) this.logger.log(`Scheduled generation skipped: ${(result as any).reason}`);
+      else this.logger.log(`Automated timetable generation completed for ${weekKey}`);
+    } catch (err: any) {
+      this.logger.error(`Automated timetable generation for ${weekKey} failed, will retry in 10 min: ${err.message}`, err.stack);
+    } finally {
+      this.running = false;
     }
   }
 

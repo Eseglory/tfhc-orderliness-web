@@ -18,12 +18,12 @@ import {
 } from '@prisma/client';
 
 export interface TimetableReviewPolicy {
-  requiredApprovalsCount: number; // default 4 (all 3 designated reviewers + platform owner)
+  requiredApprovalsCount: number; // default 1: any one designated reviewer or the platform owner can approve
   autoPublishOnFullApproval: boolean;
 }
 
 export const DEFAULT_REVIEW_POLICY: TimetableReviewPolicy = {
-  requiredApprovalsCount: 4,
+  requiredApprovalsCount: 1,
   autoPublishOnFullApproval: true,
 };
 
@@ -84,12 +84,29 @@ export class TimetableReviewService {
     try {
       const parsed = JSON.parse(setting.value);
       return {
-        requiredApprovalsCount: parsed.requiredApprovalsCount ?? 4,
+        requiredApprovalsCount: parsed.requiredApprovalsCount ?? 1,
         autoPublishOnFullApproval: parsed.autoPublishOnFullApproval ?? true,
       };
     } catch {
       return DEFAULT_REVIEW_POLICY;
     }
+  }
+
+  /**
+   * One-time switch to "any one reviewer can approve" for deployments that stored the old
+   * all-four policy. Later manual changes to the policy are respected.
+   */
+  async applyAnyOneApprovalPolicyOnce() {
+    const key = 'timetable_review_policy_any_one_v1';
+    const claim = await this.prisma.systemSetting.createMany({ data: [{ key, value: 'applied' }], skipDuplicates: true });
+    if (!claim.count) return;
+    const current = await this.getPolicy();
+    if (current.requiredApprovalsCount === 1) return;
+    await this.prisma.systemSetting.upsert({
+      where: { key: 'timetable_review_policy' },
+      update: { value: JSON.stringify({ ...current, requiredApprovalsCount: 1 }) },
+      create: { key: 'timetable_review_policy', value: JSON.stringify({ ...current, requiredApprovalsCount: 1 }) },
+    });
   }
 
   /**

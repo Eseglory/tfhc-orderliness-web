@@ -2046,7 +2046,7 @@ export default function AdminTimetablePage() {
                   Official TFHC Timetable Reviewers & Required Approvers
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
-                  Every generated weekly ushering timetable requires independent inspection and approval from all 3 designated reviewers and the Platform Owner before official publication.
+                  Every generated weekly ushering timetable is published as soon as any one of the designated reviewers or the Platform Owner approves it.
                 </p>
               </div>
               <div className="flex items-center gap-2">

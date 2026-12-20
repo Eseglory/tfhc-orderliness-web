@@ -69,6 +69,20 @@ export class TimetableService {
   }
 
   /**
+   * From Sunday 12:00 (Lagos) the upcoming week is the one everybody should land on.
+   */
+  prefersNextWeek(now = new Date()): boolean {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: process.env.TFHC_TIMEZONE || 'Africa/Lagos',
+      weekday: 'short',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const v = (type: string) => parts.find((x) => x.type === type)?.value;
+    return v('weekday') === 'Sun' && Number(v('hour')) >= 12;
+  }
+
+  /**
    * Member dashboard view:
    * Ordinary members ONLY see official PUBLISHED timetables.
    * Drafts, unapproved, and rejected versions are never exposed to ordinary members.
@@ -88,7 +102,7 @@ export class TimetableService {
         periodType: 'REGULAR_WEEKLY',
         status: TimetablePeriodStatus.PUBLISHED,
       },
-      orderBy: { weekStart: 'asc' },
+      orderBy: { weekStart: this.prefersNextWeek() ? 'desc' : 'asc' },
       include: {
         versions: {
           where: { status: TimetableVersionStatus.PUBLISHED },
@@ -380,7 +394,7 @@ export class TimetableService {
           : { in: [currentWeekMonday, nextWeekMonday] },
         periodType: 'REGULAR_WEEKLY',
       },
-      orderBy: { weekStart: 'asc' },
+      orderBy: { weekStart: !week && this.prefersNextWeek() ? 'desc' : 'asc' },
       include: {
         versions: {
           orderBy: { versionNumber: 'desc' },
@@ -632,24 +646,25 @@ export class TimetableService {
    * Automated scheduled generation triggered every Saturday for the upcoming week.
    * Guaranteed to be idempotent and prevents duplicate executions.
    */
-  async runScheduledSaturdayGeneration() {
-    const { nextWeekMonday } = this.getWatWeekStart();
+  async runScheduledSaturdayGeneration(target: 'NEXT' | 'CURRENT' = 'NEXT') {
+    const { currentWeekMonday, nextWeekMonday } = this.getWatWeekStart();
+    const targetMonday = target === 'CURRENT' ? currentWeekMonday : nextWeekMonday;
 
-    // Idempotency check: if next week's timetable was already generated and published/approved, skip
+    // Idempotency check: if the target week's timetable already exists, skip
     const existing = await this.prisma.timetablePeriod.findFirst({
-      where: { weekStart: nextWeekMonday, periodType: 'REGULAR_WEEKLY' },
-      include: { versions: { where: { status: { in: ['APPROVED', 'PUBLISHED', 'PENDING_REVIEW'] } } } },
+      where: { weekStart: targetMonday, periodType: 'REGULAR_WEEKLY' },
+      include: { versions: { where: { status: { in: ['DRAFT', 'APPROVED', 'PUBLISHED', 'PENDING_REVIEW'] } } } },
     });
 
     if (existing && existing.versions.length > 0) {
-      this.logger.log(`Timetable for week ${nextWeekMonday.toISOString()} already exists. Skipping duplicate scheduled generation.`);
-      return { skipped: true, reason: 'Already exists for upcoming week', periodId: existing.id };
+      this.logger.log(`Timetable for week ${targetMonday.toISOString()} already exists. Skipping duplicate scheduled generation.`);
+      return { skipped: true, reason: 'Already exists for target week', periodId: existing.id };
     }
 
-    this.logger.log(`Executing automated Saturday ushering timetable generation for ${nextWeekMonday.toISOString()}`);
+    this.logger.log(`Executing automated ushering timetable generation for ${targetMonday.toISOString()}`);
 
     const result = await this.generator.generateTimetable({
-      weekStart: nextWeekMonday,
+      weekStart: targetMonday,
       generationType: TimetableGenerationType.SCHEDULED_AUTO,
     });
 

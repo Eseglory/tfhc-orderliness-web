@@ -1006,8 +1006,11 @@ export class TimetableGeneratorService {
 
     // 8. Persist TimetablePeriod, TimetableVersion, Sessions and Assignments atomically
     const result = await this.prisma.$transaction(async (tx) => {
-      if (params.generationType === 'SCHEDULED_AUTO' && tx.$executeRaw) {
-        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${weekMonday.toISOString()}))`;
+      if (params.generationType === 'SCHEDULED_AUTO') {
+        // pg_advisory_xact_lock only exists on PostgreSQL; SQLite already serializes writers.
+        if (process.env.OPERATIONAL_DATABASE !== 'sqlite' && tx.$executeRaw) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${weekMonday.toISOString()}))`;
+        }
         const existing = await tx.timetablePeriod.findFirst({ where: {
           weekStart: weekMonday, periodType: 'REGULAR_WEEKLY',
           versions: { some: { status: { in: ['DRAFT', 'PENDING_REVIEW', 'APPROVED', 'PUBLISHED'] } } },
