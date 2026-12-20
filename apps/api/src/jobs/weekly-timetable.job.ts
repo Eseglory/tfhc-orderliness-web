@@ -29,11 +29,14 @@ export class WeeklyTimetableJob implements OnApplicationBootstrap {
     }).formatToParts(now);
     const value = (type: string) => parts.find((x) => x.type === type)?.value;
 
-    if (['Sun', 'Mon'].includes(value('weekday') || '') && Number(value('hour')) >= 8 && Number(value('minute')) % 15 === 0) {
+    if (['Sun', 'Mon', 'Tue'].includes(value('weekday') || '') && Number(value('hour')) >= 8 && Number(value('minute')) % 15 === 0) {
       const { currentWeekMonday, nextWeekMonday } = this.timetableService.getWatWeekStart(now);
       // A reminder failure must never prevent the timetable from being generated below.
       try {
-        await this.remindPending(value('weekday') === 'Sun' ? nextWeekMonday : currentWeekMonday, value('weekday')!);
+        // Sunday: once. Monday/Tuesday the week has started without approval, so remind every 4 hours.
+        const day = value('weekday')!;
+        const slot = day === 'Sun' ? day : day + Math.floor(Number(value('hour')) / 4);
+        await this.remindPending(day === 'Sun' ? nextWeekMonday : currentWeekMonday, slot);
       } catch (err: any) {
         this.logger.error(`Review reminder failed: ${err.message}`, err.stack);
       }
@@ -97,8 +100,8 @@ export class WeeklyTimetableJob implements OnApplicationBootstrap {
         const user = await tx.user.findFirst({ where: { id: reviewer.userId, isActive: true } });
         if (!user) return;
         await tx.memberNotification.create({ data: {
-          memberId, type: 'TIMETABLE_REVIEW_REQUEST', title: 'Reminder: review your ushering timetable',
-          body: period.label + ' is awaiting your decision. Please approve or request changes.',
+          memberId, type: 'TIMETABLE_REVIEW_REQUEST', title: 'Reminder: timetable still needs approval',
+          body: 'Members cannot see ' + period.label + ' until one reviewer approves it. Please approve or request changes now.',
           data: { versionId: version.id, url: '/admin/timetable?week=' + week },
         } });
       });

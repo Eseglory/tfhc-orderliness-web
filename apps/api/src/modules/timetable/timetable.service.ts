@@ -177,7 +177,7 @@ export class TimetableService {
           : null,
         status: pendingPeriod ? pendingPeriod.status : 'NO_TIMETABLE_YET',
         message: pendingPeriod
-          ? 'This week’s ushering timetable has been generated and is awaiting administrative review and approval.'
+          ? `The new ushering timetable (${pendingPeriod.label}) has not been approved yet. Reviewers have been reminded and it will appear here as soon as one approves.`
           : 'No ushering timetable has been generated for this week yet.',
         sessions: [],
         myAssignments: [],
