@@ -138,6 +138,7 @@ function createHarness(options: {
   };
 
   const prismaMock: any = {
+    absenceExcuse: { findMany: jest.fn().mockImplementation(async () => (options as any).excuses ?? []) },
     systemSetting: {
       findUnique: jest.fn().mockImplementation(async ({ where }: any) => {
         const val = systemSettings[where.key];
@@ -201,6 +202,16 @@ function createHarness(options: {
 
 describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 Staffing Rules', () => {
   const weekMonday = new Date('2026-12-07T00:00:00.000Z');
+
+  it('still generates when a member has an approved excuse covering Sunday', async () => {
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
+    const excuses = [{ memberId: eligible[9].memberId, startDate: new Date('2026-12-01T00:00:00Z'), endDate: new Date('2027-01-30T00:00:00Z'), meeting: null }];
+    const { service } = createHarness({ eligibleMembers: eligible, excuses } as any);
+    const result = await service.generateTimetable({ weekStart: weekMonday, generationType: TimetableGenerationType.MANUAL_INITIAL, customSeed: 'excused' });
+    for (const session of result.sessions as any[]) {
+      expect(session.assignments.map((a: any) => a.memberId)).not.toContain(eligible[9].memberId);
+    }
+  });
 
   it.each([30, 31, 36, 40, 45])(
     'assigns EVERY active member on Sunday and >= 8 unique active members to EVERY weekly service (pool size = %i)',

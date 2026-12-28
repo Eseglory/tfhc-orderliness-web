@@ -393,6 +393,7 @@ export class TimetableGeneratorService {
    * 5. Supervising minister & lead usher requirements are satisfied.
    */
   validateGeneratedSchedule(params: {
+    excusedSundayIds?: Set<string>;
     eligibleMembers: MemberEligibilityResult[];
     assignedPerSession: Map<string, string[]>;
     requiredPerSession: Map<string, number>;
@@ -455,7 +456,8 @@ export class TimetableGeneratorService {
       ...(params.assignedPerSession.get('SUNDAY_THIRD') || []),
     ]);
 
-    const missingFromSunday = Array.from(eligibleIds).filter((id) => !sundayAssigned.has(id));
+    // Members excused from Sunday are deliberately unscheduled, so they are not "missing".
+    const missingFromSunday = Array.from(eligibleIds).filter((id) => !sundayAssigned.has(id) && !params.excusedSundayIds?.has(id));
     if (missingFromSunday.length > 0) {
       errors.push(
         `${missingFromSunday.length} active eligible member(s) were not assigned to any Sunday service.`,
@@ -924,6 +926,7 @@ export class TimetableGeneratorService {
     // 7. Strict Post-Generation Validation (MUST pass before persisting anything)
     const validation = this.validateGeneratedSchedule({
       eligibleMembers: sundayPool,
+      excusedSundayIds: unavailableOn(6),
       assignedPerSession,
       requiredPerSession,
       assignedMinisters,

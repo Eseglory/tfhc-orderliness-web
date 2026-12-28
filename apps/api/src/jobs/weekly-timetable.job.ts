@@ -77,8 +77,27 @@ export class WeeklyTimetableJob implements OnApplicationBootstrap {
       else this.logger.log(`Automated timetable generation completed for ${weekKey}`);
     } catch (err: any) {
       this.logger.error(`Automated timetable generation for ${weekKey} failed, will retry in 10 min: ${err.message}`, err.stack);
+      // Never fail silently: tell the reviewers why the week is missing.
+      await this.alertGenerationFailed(weekKey.slice(0, 10), String(err.message)).catch((e) => this.logger.error(`Failure alert could not be sent: ${e.message}`));
     } finally {
       this.running = false;
+    }
+  }
+
+  /** One in-app alert per reviewer, per week, per day, while generation keeps failing. */
+  async alertGenerationFailed(week: string, reason: string) {
+    const today = new Date().toISOString().slice(0, 10);
+    for (const reviewer of await this.reviewService.getReviewers()) {
+      const memberId = reviewer.user.member?.id;
+      if (!memberId) continue;
+      const key = ['generation-failed', week, today, reviewer.userId].join(':');
+      const claim = await this.prisma.systemSetting.createMany({ data: [{ key, value: 'sent' }], skipDuplicates: true });
+      if (!claim.count) continue;
+      await this.prisma.memberNotification.create({ data: {
+        memberId, type: 'TIMETABLE_REVIEW_REQUEST', title: 'Timetable was NOT generated',
+        body: `The timetable for the week of ${week} could not be generated: ${reason}`.slice(0, 500),
+        data: { url: '/admin/timetable' },
+      } });
     }
   }
 
