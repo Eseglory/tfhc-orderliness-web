@@ -933,7 +933,12 @@ export class TimetableGeneratorService {
       hasMinisterCandidates: ministerCandidates.length > 0,
     });
 
-    if (!validation.valid) {
+    // The unattended weekly run must always leave something for reviewers to fix: a missing
+    // timetable is worse than one with a flagged gap. Manual generation still refuses.
+    if (!validation.valid && params.generationType === 'SCHEDULED_AUTO') {
+      this.logger.warn(`Saving timetable with staffing problems: ${validation.errors.join(' ')}`);
+      leadWarnings.push(...validation.errors.map((e) => `CHECK BEFORE APPROVING: ${e}`));
+    } else if (!validation.valid) {
       throw new BadRequestException(
         `Generated timetable failed staffing validation: ${validation.errors.join(' ')}`,
       );

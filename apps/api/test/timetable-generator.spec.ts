@@ -213,6 +213,16 @@ describe('TimetableGeneratorService — Mandatory Sunday Coverage & Minimum 8 St
     }
   });
 
+  it('saves a scheduled timetable with warnings instead of discarding it', async () => {
+    const eligible = Array.from({ length: 30 }, (_, i) => makeEligibleMember(i + 1));
+    const { service } = createHarness({ eligibleMembers: eligible });
+    jest.spyOn(service, 'validateGeneratedSchedule').mockReturnValue({ valid: false, errors: ['some rule broke'] });
+    const scheduled = await service.generateTimetable({ weekStart: weekMonday, generationType: TimetableGenerationType.SCHEDULED_AUTO, customSeed: 'w' });
+    expect(scheduled.version.status).toBe(TimetableVersionStatus.PENDING_REVIEW);
+    expect(JSON.stringify(scheduled.version.metadata)).toContain('some rule broke');
+    await expect(service.generateTimetable({ weekStart: weekMonday, generationType: TimetableGenerationType.MANUAL_INITIAL })).rejects.toThrow('some rule broke');
+  });
+
   it.each([30, 31, 36, 40, 45])(
     'assigns EVERY active member on Sunday and >= 8 unique active members to EVERY weekly service (pool size = %i)',
     async (memberCount) => {
